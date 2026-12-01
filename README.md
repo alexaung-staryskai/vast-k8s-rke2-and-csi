@@ -101,16 +101,15 @@ Continue when it ends with `All checks passed.` Otherwise fix each `FAIL` line
 firewalld until you revert, so use it only on a trusted lab network.
 
 **If it reports that Docker or containerd is running**, either stop them yourself or add
-`--disable-docker` to both this command and the install command:
+`--disable-docker` and run the checks again. Preflight itself stops nothing. Use the same option in Step 6.
 
 ```bash
 ./rke2.sh preflight "${NODES[@]}" --disable-docker
-./rke2.sh install "${NODES[@]}" --disable-docker
 ```
 
-**Running containers on all three VMs are stopped, and stay stopped after a revert** unless you use
-`revert --restore-docker`. Preflight lists each one. Nothing is deleted: images, volumes and
-containers stay on disk.
+**With this option, install stops the running containers on all three VMs, and they stay stopped after
+a revert** unless you use `revert --restore-docker`. Preflight lists each one. Nothing is deleted:
+images, volumes and containers stay on disk.
 
 Preflight refuses if stopping Docker could not be undone: a container started with `--rm`,
 a paused container, Docker Swarm, another service that depends on Docker, or containers started
@@ -118,18 +117,45 @@ directly in containerd.
 
 ## Step 6. Install
 
+Use the same options as in the preflight that passed in Step 5.
+
+**If Docker and containerd are not running on the VMs:**
+
 ```bash
 ./rke2.sh install "${NODES[@]}"
 ```
 
-Type `install` when asked. The script then:
+**If Docker or containerd is running on any VM:**
+
+```bash
+./rke2.sh install "${NODES[@]}" --disable-docker
+```
+
+Without `--disable-docker`, install refuses to start while Docker or containerd is running.
+The option is safe to use when only some of the VMs run Docker: the others are not affected.
+If you used `--disable-firewalld` in Step 5, add it here too.
+
+Install first runs the Step 5 checks again. With `--disable-docker`, **read the `running container will
+be STOPPED` lines** before you go on: those containers go offline. Then type `install` when asked.
+(`--yes` skips that question, so you get no chance to stop.)
+
+The script then:
 
 1. Saves a baseline of every node, used later by revert
-2. Installs the control plane, then each worker
+2. On each node, control plane first and then each worker:
+   - with `--disable-docker`, records the Docker state, then stops and disables Docker and containerd
+   - installs and starts RKE2
 3. Waits for three `Ready` nodes and the system deployments
 4. Saves the admin kubeconfig to `state/kubeconfig`
 
 Success ends with `Done.` The IPs are remembered, so later commands do not need them.
+
+**Docker stays off after the install**, including after a reboot. Images, volumes and containers stay on
+disk. Only `./rke2.sh revert --restore-docker` turns Docker back on and starts those containers again.
+A plain `./rke2.sh revert` leaves it off. See [Revert](#revert).
+
+If install stops with an error, run `./rke2.sh revert --restore-docker`, fix the cause, then install
+again. Restoring Docker first lets the next install record its original state.
 
 Keep the `state/` folder private. Its kubeconfig gives full control of the cluster.
 
@@ -160,10 +186,15 @@ It uses the cluster in `KUBECONFIG`, which you set in Step 7. If that is not set
 
 The script:
 
-1. Checks that the cluster answers and every node is `Ready`
+1. Waits up to 5 minutes until the cluster is really up: the API is ready, and every node is `Ready`
+   and has sent a new heartbeat. It also waits for the system pods
 2. Starts one web pod on each worker, in a new namespace called `demo-test`
 3. From a check pod, reaches the web service by name (DNS) and each web pod by IP
 4. Deletes `demo-test`, even if a check fails or you press Ctrl-C
+
+The wait in step 1 normally takes up to 25 seconds, and `no new heartbeat yet` lines during it are normal.
+If the cluster was still starting, for example after a reboot, the script also checks that the nodes stay
+up for 40 seconds.
 
 With two workers, success looks like this (your IPs will differ):
 
@@ -182,7 +213,9 @@ The cluster is ready.
 | Command | What it does |
 |---|---|
 | `./test-workload.sh --keep` | Leaves the test workload running so you can look at it. Remove it with `kubectl delete namespace demo-test` |
-| `TIMEOUT=600 ./test-workload.sh` | Waits up to 600 seconds at each step instead of 300, for slow downloads |
+| `TIMEOUT=600 ./test-workload.sh` | Allows 600 seconds instead of 300 for each step after that, for slow downloads |
+| `WAIT=600 ./test-workload.sh` | Waits up to 600 seconds for the cluster to come up, instead of 300 |
+| `WAIT=0 ./test-workload.sh` | Does not wait. Fails at once if the API or a node is not ready, and does not check heartbeats |
 | `./test-workload.sh --help` | Shows the usage |
 
 The exit code is 0 on success and non-zero on failure, so you can use it in automation.
@@ -195,8 +228,12 @@ the pods and their warnings.
 | Result | What to do |
 |---|---|
 | `kubectl is not installed on this computer` | Install `kubectl`, or use `./rke2.sh status` for a basic check |
-| `cannot reach the cluster` | Check that `KUBECONFIG` is the right file and that port 6443 on the control plane is open |
-| `nodes not Ready` | See [Troubleshooting](#troubleshooting) |
+| `kubeconfig not found` | Check `KUBECONFIG`, or run `./rke2.sh kubeconfig` to save it again |
+| `the cluster refused this kubeconfig` | Wrong or old kubeconfig. Run `./rke2.sh kubeconfig` to save it again |
+| `the cluster is not up`, with `API not ready` | Check that the control plane VM is on, port 6443 is open, and `rke2-server` is running |
+| `the cluster is not up`, with `nodes not up` | Check that the named VMs are on and their RKE2 service is running. See [Restarting the cluster](#restarting-the-cluster) |
+| `the cluster only just came up` | Run it again |
+| `... in kube-system is not ready` | Look at the system pods: `kubectl get pods -n kube-system -o wide` |
 | `namespace demo-test already exists` | If it is left from an earlier test, run `kubectl delete namespace demo-test` |
 | `the web pods did not start` | If the warnings mention image pulls, the nodes cannot download from Docker Hub. Otherwise try a longer `TIMEOUT` |
 | `the check pod did not finish` | Same as above, for the `busybox` image |
@@ -335,7 +372,8 @@ Run `unset SSH_PASS` when you finish.
 | `failed to get runtime image` | The VM could not download from Docker Hub. The script tries 6 times. If it still fails, check DNS and internet access on that VM, then revert and install again |
 | `package plan is not cleanly reversible` | The Rocky VM has packages newer than 9.5. Use a VM with stock 9.5 packages |
 | `these IPs differ from the cluster this folder installed` | Revert that cluster first, or use a separate copy of this folder |
-| Install stopped part way | Run `./rke2.sh revert`, fix the cause, then install again |
+| Install stopped part way | Run `./rke2.sh revert` (with `--restore-docker` if you used `--disable-docker`), fix the cause, then install again |
+| `unexpected EOF`, `connection refused` or `context deadline exceeded` after a reboot | The cluster is still starting. See [After a restart](#after-a-restart) |
 | A node is not `Ready` | On that VM: `sudo journalctl -u rke2-server -n 50` (control plane) or `rke2-agent` (workers) |
 
 ## Restarting the cluster
@@ -348,8 +386,9 @@ comes back without any command from you. If install turned Docker off, it stays 
 | control-plane | `rke2-server` |
 | worker-1, worker-2 | `rke2-agent` |
 
-This applies once `install` has finished on all three nodes. A reboot with RKE2 installed has not been
-tested with this script yet, so try one before you rely on it.
+This applies once `install` has finished on all three nodes. It was tested by rebooting a cluster of
+three Rocky Linux 9.5 VMs (x86_64, SELinux enforcing): all three nodes and the system pods came back by
+themselves, a few minutes after the VMs went down.
 
 The IP addresses below are examples. Replace them, and the SSH user `k8sadmin`, with yours.
 
@@ -360,22 +399,56 @@ The IP addresses below are examples. Replace them, and the SSH user `k8sadmin`, 
 2. **Shut down the workers, then the control plane.**
 3. **Start the control plane first, then the workers.** If they all start together, the workers keep
    retrying until the control plane is up.
-4. **Wait a few minutes, then check** from the `rke2` folder on your computer:
-
-   ```bash
-   export KUBECONFIG="$PWD/state/kubeconfig"
-   kubectl get nodes
-   kubectl get pods -A
-   ```
-
-   Expect three `Ready` nodes, and every pod `Running` or `Completed`. Some pods may restart a few
-   times first.
-
+4. **Wait about 5 minutes, then check the cluster** as described in
+   [After a restart](#after-a-restart).
 5. **Scale your workloads back up.**
 
 The VMs must keep the **same IP addresses**, because the cluster settings use them. If they use DHCP,
 reserve those addresses. Images already on the nodes are normally reused, so a reboot should not
 depend much on Docker Hub.
+
+### After a restart
+
+Right after a restart, errors such as `unexpected EOF`, `connection refused` or `context deadline exceeded`
+are normal. The API is still starting. Wait about 5 minutes, then, from the `rke2` folder on your computer:
+
+1. **Check that the API is ready.** It should print `ok`:
+
+   ```bash
+   export KUBECONFIG="$PWD/state/kubeconfig"
+   kubectl get --raw /readyz
+   ```
+
+2. **Check that every node is sending heartbeats.** Run this twice, 15 seconds apart. Every time
+   shown (in UTC) must change:
+
+   ```bash
+   kubectl get lease -n kube-node-lease -o custom-columns=NODE:.metadata.name,HEARTBEAT:.spec.renewTime
+   ```
+
+   **Do not rely on `kubectl get nodes` alone.** For a short time after a restart it still shows `Ready`
+   from before, even for a node that is not back yet.
+
+3. **Check the nodes and pods.** Expect three `Ready` nodes, and every pod `Running` or `Completed`:
+
+   ```bash
+   kubectl get nodes
+   kubectl get pods -A
+   ```
+
+   One or two more restarts per pod, and `Rebooted`, `BackOff` or `Readiness probe failed` events from
+   the startup, are normal. They should not keep increasing.
+
+4. **Test DNS and pod networking:**
+
+   ```bash
+   ./test-workload.sh
+   ```
+
+   It waits for the cluster by itself, so you can also run it straight after a restart in place of
+   checks 1 and 2.
+
+If a node is still missing after 10 minutes, continue with the next section.
 
 ### If it does not start by itself
 
