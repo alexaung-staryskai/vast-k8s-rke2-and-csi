@@ -1,6 +1,6 @@
 # k8s-manager
 
-**Using the app? See the user manual: [k8s-and-vast-readme.md](../k8s-and-vast-readme.md).**
+**Using the app? See the user manual: [k8s-and-vast-demo-app-readme.md](../k8s-and-vast-demo-app-readme.md).**
 
 A web app for preparing and presenting the VAST CSI + COSI demo. It runs on your computer, walks through
 the eleven steps from three empty VMs to a pod that uses VAST volumes and buckets, and back again.
