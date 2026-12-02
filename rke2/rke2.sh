@@ -141,6 +141,10 @@ revert(){
   elif root control-plane test -e /var/lib/rancher/rke2/server/db && [ $FORCE = 0 ]; then
     die "rke2-server is stopped, so volumes cannot be checked. Start it, or use --force if no VAST volumes exist"
   fi
+  if [ "$NODE" = all ] && [ $FORCE = 0 ]; then
+    pv=$(root control-plane "sh -c 'test -e /var/lib/vast-demo && echo yes || echo no'") || die "cannot check for the VAST drivers; nothing was changed"
+    [ "$pv" = no ] || die "the VAST drivers are still installed. Run vast/vast.sh revert first, so that no buckets or volumes are left behind on VAST"
+  fi
   confirm "This removes RKE2 and everything in it from: $list.$( [ -n "$RD" ] || echo " Docker and containerd will be left stopped there.")" revert
   if [ "$NODE" != all ]; then
     say "draining $NODE"

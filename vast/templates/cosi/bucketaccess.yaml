@@ -1,0 +1,10 @@
+# Kubernetes writes the S3 keys into the secret vast-bucket-credentials.
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketAccess
+metadata:
+  name: vast-bucket-access
+  namespace: vast-demo-cosi
+spec:
+  bucketClaimName: vast-bucket
+  bucketAccessClassName: vast-s3-key
+  credentialsSecretName: vast-bucket-credentials

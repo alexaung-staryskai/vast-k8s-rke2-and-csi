@@ -90,6 +90,20 @@ This lasts until you close the terminal. The script asks for the SSH password ea
 This changes nothing on the VMs.
 
 ```bash
+./rke2.sh preflight "${NODES[@]}" --disable-docker
+```
+
+**With this option, install stops the running containers on all three VMs, and they stay stopped after
+a revert** unless you use `revert --restore-docker`. Preflight lists each one. Nothing is deleted:
+images, volumes and containers stay on disk.
+
+Preflight refuses if stopping Docker could not be undone: a container started with `--rm`,
+a paused container, Docker Swarm, another service that depends on Docker, or containers started
+directly in containerd.
+
+---
+
+```bash
 ./rke2.sh preflight "${NODES[@]}"
 ```
 
@@ -102,18 +116,6 @@ firewalld until you revert, so use it only on a trusted lab network.
 
 **If it reports that Docker or containerd is running**, either stop them yourself or add
 `--disable-docker` and run the checks again. Preflight itself stops nothing. Use the same option in Step 6.
-
-```bash
-./rke2.sh preflight "${NODES[@]}" --disable-docker
-```
-
-**With this option, install stops the running containers on all three VMs, and they stay stopped after
-a revert** unless you use `revert --restore-docker`. Preflight lists each one. Nothing is deleted:
-images, volumes and containers stay on disk.
-
-Preflight refuses if stopping Docker could not be undone: a container started with `--rm`,
-a paused container, Docker Swarm, another service that depends on Docker, or containers started
-directly in containerd.
 
 ## Step 6. Install
 
@@ -291,6 +293,8 @@ kubectl delete namespace demo-test
 
 ### Remove everything
 
+If the VAST drivers are installed, follow [Revert the whole setup](#revert-the-whole-setup) instead.
+
 1. Delete any workloads and PVCs that use VAST, while the CSI driver is still installed.
    Uninstalling RKE2 does not delete anything on VAST.
 2. Check that `kubectl get pv` lists nothing.
@@ -375,6 +379,342 @@ Run `unset SSH_PASS` when you finish.
 | Install stopped part way | Run `./rke2.sh revert` (with `--restore-docker` if you used `--disable-docker`), fix the cause, then install again |
 | `unexpected EOF`, `connection refused` or `context deadline exceeded` after a reboot | The cluster is still starting. See [After a restart](#after-a-restart) |
 | A node is not `Ready` | On that VM: `sudo journalctl -u rke2-server -n 50` (control plane) or `rke2-agent` (workers) |
+
+## VAST CSI and COSI drivers
+
+[vast.sh](vast/vast.sh) installs the VAST CSI driver (NFS volumes) and COSI driver (S3 buckets), version 2.7.4,
+with Helm 3 on the control plane. It needs a cluster installed with `rke2.sh` from this folder.
+Run it from the `vast` folder. Add `csi` or `cosi` after a command to act on one driver only.
+
+### 1. Check the nodes and install the drivers
+
+```bash
+cd ../vast
+./vast.sh preflight
+./vast.sh install
+```
+
+Install does not contact VAST and needs no VAST credentials. Every download is checked against a pinned checksum.
+
+### 2. Prepare VAST
+
+In the VAST Web UI, for the tenant you want to use (VAST 5.3.3 or later):
+
+1. A VIP pool in that tenant, reachable from all nodes
+2. A view policy for NFS and one for S3, both in that tenant
+3. For COSI: **Trash folder access** turned on (Settings > Cluster > General)
+4. A role with Create, View, Edit and Delete on **Logical**. Do not use the built-in `csi` role
+5. A manager of type **Tenant Admin** for that tenant, with that role (Administrators > Managers)
+6. An API token for that manager (see below)
+
+**Use a Tenant Admin, not a Cluster Admin**, for any tenant other than `default`. With a Cluster Admin token,
+CSI volumes may still work, but COSI fails: the bucket owner user is created in the default provider, and
+the bucket then fails with `404 ... user ... was not found`. `verify` checks this.
+
+To create the token, use one of these. The token is shown only once; paste it into `vast.sh` when asked,
+and do not save it in a file or chat.
+
+- As the Tenant Admin, with [vastpy](https://pypi.org/project/vastpy/) on your computer (zsh shown; in bash use
+  `read -rsp 'Password: ' TA_PASS; echo`). Creating a token can need Create permission on **Security**:
+
+  ```bash
+  python3 -m venv ~/.vastpy && ~/.vastpy/bin/pip install vastpy
+  read -rs "TA_PASS?Tenant Admin password: "; echo
+  ~/.vastpy/bin/vastpy-cli --address vms.example.com --user TENANT_ADMIN \
+    --password "$TA_PASS" --tenant-name my-tenant \
+    post apitokens owner=TENANT_ADMIN name=k8s-drivers
+  unset TA_PASS
+  ```
+
+  Give `--address` as a bare host name, without `https://`. If this fails, run it again with `get managers`
+  instead of the `post ...` part: if that fails too, the user name, password or tenant is wrong.
+
+- Or a Cluster Admin creates it for the Tenant Admin, in `vcli` on the cluster:
+
+  ```
+  vcli: admin> apitoken create --owner TENANT_ADMIN --name k8s-drivers
+  ```
+
+### 3. Verify the VAST settings and network
+
+This is read-only. It checks the VAST settings, then reaches VMS and every VIP in the pool (the first 64) from
+every node: ports 2049 and 111 for NFS, and 443 (or 80) for S3.
+
+CSI and COSI can use different paths, so verify and configure each one on its own. The COSI path must not be an
+S3 bucket view or inside one, for example a tenant's default view with S3 turned on; VAST refuses buckets there.
+
+```bash
+./vast.sh verify csi --vms vms.example.com --tenant my-tenant --vip-pool my-pool \
+  --nfs-policy my-nfs-policy --path /k8s-demo
+
+./vast.sh verify cosi --vms vms.example.com --tenant my-tenant --vip-pool my-pool \
+  --s3-policy my-s3-policy --path /k8s-demo-cosi
+```
+
+It asks for the API token. To use a password instead, add `--auth password --user NAME`.
+If VMS does not have a publicly trusted certificate, add `--ca FILE`.
+
+| Check | If it fails |
+|---|---|
+| VIP pool and view policies are in the tenant | Fix the names, or create them in that tenant |
+| Login sees only this tenant | The token is not a Tenant Admin's. `FAIL` for COSI, a warning for CSI only |
+| COSI path is not on or inside an S3 view | Choose another `--path` for COSI |
+| VMS and every VIP are reachable from every node | Check routes and firewalls. A DNS warning alone is not fatal |
+
+### 4. Configure
+
+Run the same commands with `configure` instead of `verify`, one for `csi` and one for `cosi`. It repeats the
+verification, then stores the credentials in the cluster and creates these classes:
+
+| Kind | Name |
+|---|---|
+| StorageClass | `vast-nfs` |
+| VolumeSnapshotClass | `vast-snapshot` |
+| BucketClass | `vast-s3` |
+| BucketAccessClass | `vast-s3-key` |
+
+```bash
+./vast.sh configure csi --vms <VMS-IP-or-Host-Name>/ --tenant <Tenant-name> --vip-pool <VIP-Pool-Name> \
+  --nfs-policy <NFS-View-Policy-Name> --s3-policy <S3-View-Policy-Name> --path /<View-Path-Name-to-be-created>
+```
+
+```bash
+./vast.sh configure cosi --vms <VMS-IP-or-Host-Name>/ --tenant <Tenant-name> --vip-pool <VIP-Pool-Name> \
+  --nfs-policy <NFS-View-Policy-Name> --s3-policy <S3-View-Policy-Name> --path /<View-Path-Name-to-be-created>
+```
+
+**Deleting a volume claim or a bucket claim deletes its data on VAST.** CSI creates data only under
+`PATH/csi` and COSI only under `PATH/cosi`, where `PATH` is the `--path` given to that driver.
+
+Kubernetes does not allow these classes to be changed. To change the policy or `--path` of a driver later,
+delete its claims, then `./vast.sh revert cosi` (or `csi`), `./vast.sh install cosi` and `configure` again.
+To change only the token, see [Replace the API token](#5-replace-the-api-token).
+
+`configure` also fills in the files in [templates](vast/templates) with your settings and writes them to
+`vast/generated/TENANT/`, which git ignores. They contain no passwords or tokens. To change a file, edit the
+template and run `configure` again: it replaces the generated files.
+
+| Generated file | What it is | Used by |
+|---|---|---|
+| `csi/values.yaml`, `cosi/values.yaml` | Driver settings and classes | `configure` |
+| `csi/namespace.yaml`, `csi/pvc.yaml`, `csi/pod.yaml` | Example volume and a pod that mounts it | You |
+| `cosi/namespace.yaml`, `cosi/bucketclaim.yaml`, `cosi/bucketaccess.yaml` | Example bucket and its S3 keys | You |
+
+`configure` does not apply the examples. To try them, from the project folder:
+
+```bash
+cd ../
+export KUBECONFIG="$PWD/rke2/state/kubeconfig"
+G=vast/generated/<replace-with-your-vast-tenant-name>
+
+kubectl apply -f $G/csi/namespace.yaml
+kubectl apply -f $G/csi/pvc.yaml -f $G/csi/pod.yaml
+kubectl get pvc,pod -n vast-demo-csi
+
+kubectl apply -f $G/cosi/namespace.yaml
+kubectl apply -f $G/cosi/bucketclaim.yaml -f $G/cosi/bucketaccess.yaml
+kubectl get bucketclaim,bucketaccess,secret -n vast-demo-cosi
+```
+
+Check the results. The volume claim should be `Bound` and the pod `Running`. The bucket takes up to a minute:
+
+```bash
+kubectl get bucketclaim vast-bucket -n vast-demo-cosi -o jsonpath='{.status.bucketReady}{"\n"}'          # true
+kubectl get bucketaccess vast-bucket-access -n vast-demo-cosi -o jsonpath='{.status.accessGranted}{"\n"}' # true
+kubectl get secret vast-bucket-credentials -n vast-demo-cosi    # has BucketInfo: S3 endpoint and keys
+```
+
+In VAST, the volume is a view under `PATH/csi` with a quota, and the bucket is an S3 view under `PATH/cosi`
+owned by a local user named `bucket-...` that the driver created.
+
+If a claim stays pending, read the driver's error:
+
+```bash
+kubectl describe pvc vast-pvc -n vast-demo-csi | tail -5
+kubectl logs -n vast-csi deploy/csi-vast-controller -c csi-vast-plugin --since=10m | grep -i error | tail -5
+kubectl logs -n vast-cosi deploy/cosi-vast-provisioner -c cosi-vast-plugin --since=10m \
+  | grep -E 'ApiError|HTTPError|"detail"' | tail -5
+```
+
+| COSI error | Cause and fix |
+|---|---|
+| `400` about the bucket path | The COSI path is inside an S3 view. Use another `--path` (see the note under step 4) |
+| `404 ... user ... was not found` | The token is a Cluster Admin's. Use a Tenant Admin token ([Replace the API token](#5-replace-the-api-token)) |
+| `403`, or permission denied | The Tenant Admin's role lacks a permission |
+
+A failed bucket can leave its `bucket-...` user behind in VAST (Local Users). Before trying again, delete the
+bucket claim and access, then delete that user if it has no access keys.
+
+To remove them again. **This deletes the example data on VAST:**
+
+```bash
+kubectl delete -f $G/csi/pod.yaml
+kubectl delete -f $G/csi/pvc.yaml
+kubectl delete -f $G/cosi/bucketaccess.yaml
+kubectl delete -f $G/cosi/bucketclaim.yaml
+kubectl delete -f $G/csi/namespace.yaml -f $G/cosi/namespace.yaml
+```
+
+The token is stored as a Kubernetes secret, which anyone with admin access to the cluster can read.
+
+### 5. Replace the API token
+
+Do this when the token expires, was shown to someone, or was the wrong user's. Existing volumes and buckets
+keep working while you do it.
+
+1. Create a new token (see [step 2](#2-prepare-vast)).
+2. Run `configure` for each driver with **exactly the same options as before**, and enter the new token.
+3. Restart the controllers, so that none keeps a session with the old token:
+
+   ```bash
+   kubectl rollout restart -n vast-csi deploy/csi-vast-controller
+   kubectl rollout restart -n vast-cosi deploy/cosi-vast-provisioner
+   ```
+
+4. Create a test claim to check that the new token works, then revoke the old token in VAST
+   (Administrators > API Tokens).
+
+### 6. Status and revert
+
+```bash
+./vast.sh status
+./vast.sh revert
+```
+
+Revert refuses while VAST volumes, snapshots or buckets exist, so nothing is left behind on VAST.
+Run it before `rke2.sh revert`, which refuses while the drivers are installed.
+
+### Share with clients
+
+Only some of the generated files are meant for clients:
+
+| Files | For whom | What they contain |
+|---|---|---|
+| `csi/pvc.yaml`, `csi/pod.yaml`, `cosi/bucketclaim.yaml`, `cosi/bucketaccess.yaml`, `namespace.yaml` | Users of the cluster | Requests only, such as 10 GiB from class `vast-nfs` or a bucket from `vast-s3`. `pvc.yaml` names the tenant in a comment |
+| `csi/values.yaml`, `cosi/values.yaml` | Whoever installs the drivers | VMS host name, tenant, VIP pool, policies and path. No token, but internal information |
+
+None of the files contain the token. It stays in a Kubernetes secret on the cluster.
+
+#### Clients that use this cluster
+
+Give them only the request files. They can then create volumes and buckets themselves without a VAST account,
+because the drivers use the Tenant Admin token for them. Before you do:
+
+1. **Give each client their own namespace**, and change `namespace:` in their files.
+2. **Grant permissions.** The built-in `edit` role covers volume claims (PVCs), but not bucket claims, bucket
+   access or snapshots. Add a Role for those:
+
+   ```yaml
+   apiVersion: rbac.authorization.k8s.io/v1
+   kind: Role
+   metadata:
+     name: vast-self-service
+     namespace: client-a
+   rules:
+     - apiGroups: ["objectstorage.k8s.io"]
+       resources: ["bucketclaims", "bucketaccesses"]
+       verbs: ["get", "list", "watch", "create", "delete"]
+     - apiGroups: ["snapshot.storage.k8s.io"]        # only if snapshots are wanted
+       resources: ["volumesnapshots"]
+       verbs: ["get", "list", "watch", "create", "delete"]
+   ```
+
+   Then bind it and `edit` to the client: `kubectl create rolebinding ... --role=vast-self-service` and
+   `--clusterrole=edit`, with `--user` or `--group`.
+3. **Set limits.** Anyone who can create a claim can use capacity in the tenant. Cap each namespace:
+
+   ```yaml
+   apiVersion: v1
+   kind: ResourceQuota
+   metadata:
+     name: vast-limits
+     namespace: client-a
+   spec:
+     hard:
+       vast-nfs.storageclass.storage.k8s.io/requests.storage: 100Gi
+       vast-nfs.storageclass.storage.k8s.io/persistentvolumeclaims: "10"
+       count/bucketclaims.objectstorage.k8s.io: "5"
+   ```
+
+4. **Warn them:** deleting a claim deletes its data on VAST.
+5. **All clients share one tenant, path and VIP pool on VAST.** If clients must be separated on VAST, they need
+   separate tenants or classes.
+
+#### Clients with their own cluster
+
+The generated files alone are not enough, and their `values.yaml` points at your tenant. Give them this
+repository instead: [vast.sh](vast/vast.sh), the [templates](vast/templates) and this README. They then:
+
+1. Prepare their own tenant, VIP pool, policies and Tenant Admin token ([step 2](#2-prepare-vast)).
+2. Run `preflight`, `install`, `verify` and `configure` with their own values. `configure` generates their
+   own copies of the files in `vast/generated/THEIR-TENANT/`.
+
+## Revert the whole setup
+
+Use this to take the VMs back to their original state, for example to replay every step for testing. Revert in
+this order: VAST data, drivers, RKE2, then reboot. Each script refuses to run if the step before it was skipped.
+
+1. **Delete the examples and any client claims.** This deletes their views, quotas and buckets on VAST.
+   From the project folder:
+
+   ```bash
+   export KUBECONFIG="$PWD/rke2/state/kubeconfig"
+   G=vast/generated/my-tenant
+
+   kubectl delete -f $G/csi/pod.yaml
+   kubectl delete -f $G/csi/pvc.yaml
+   kubectl delete -f $G/cosi/bucketaccess.yaml
+   kubectl delete -f $G/cosi/bucketclaim.yaml
+   kubectl delete -f $G/csi/namespace.yaml -f $G/cosi/namespace.yaml
+   ```
+
+   Check that nothing is left. Both should print `No resources found`:
+
+   ```bash
+   kubectl get pv
+   kubectl get bucket,bucketclaim,bucketaccess -A
+   ```
+
+2. **Remove the VAST drivers.** This removes both drivers, their secrets and classes, the COSI CRDs and
+   controller, and Helm. Type `revert` when asked:
+
+   ```bash
+   cd vast
+   ./vast.sh revert
+   ```
+
+3. **Remove RKE2.** Type `revert` when asked:
+
+   ```bash
+   cd ../rke2
+   ./rke2.sh revert --restore-docker
+   ```
+
+   `--restore-docker` puts Docker and the containers that install stopped back as they were. Leave it out to
+   keep Docker stopped.
+
+4. **Reboot the three VMs** to clear kernel modules and network state held in memory.
+
+5. **On VAST (optional).** The scripts do not touch these:
+   - Local Users: delete any leftover `bucket-...` users.
+   - Element Store: the empty base folders of `--path` (`.../csi` and `.../cosi`) may remain. They can stay;
+     a replay reuses them.
+   - Keep the Tenant Admin, role, VIP pool and policies to replay. Revoke any token that was exposed, and
+     create a fresh one for the replay.
+
+6. **Local files (optional).** For a fresh replay, also delete what the scripts wrote on your computer.
+   All of it is ignored by git:
+
+   ```bash
+   cd ..
+   rm -rf rke2/state vast/generated
+   ```
+
+   Keep `rke2/config.local.env` to reuse your IP addresses.
+
+Small traces can remain, such as system caches and a `booleans.local` file on Rocky. For an exact original
+state, restore VM snapshots taken before the first install. Taking snapshots after this revert gives you a
+clean point to return to for each future replay.
 
 ## Restarting the cluster
 

@@ -1,0 +1,12 @@
+# Helm values for the VAST COSI driver.
+verifySsl: true
+bucketClasses:
+  vast-s3:
+    secretName: vast-mgmt
+    secretNamespace: vast-cosi
+    vipPool: "__VIP_POOL__"
+    viewPolicy: "__S3_POLICY__"
+    storagePath: "__PATH__/cosi"
+    scheme: "__S3_SCHEME__"
+bucketAccessClasses:
+  vast-s3-key: {}
