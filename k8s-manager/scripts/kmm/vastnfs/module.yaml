@@ -1,0 +1,46 @@
+# From k8s/base/vastnfs.module.yaml of vast-data/openshift-vastnfs-kmm-operator @ ff40714, changed for RKE2.
+# See README.md. Filled in and applied by kmm.sh install.
+apiVersion: kmm.sigs.x-k8s.io/v1beta1
+kind: Module
+metadata:
+  name: vastnfs
+  namespace: vast-kmm
+  labels:
+    vast-demo/installed: "true"
+spec:
+  # RKE2: only the nodes that kmm.sh labels (the workers). VAST's file uses {} (all nodes).
+  selector:
+    vast-demo/vastnfs: "true"
+  moduleLoader:
+    container:
+      modprobe:
+        dirName: /opt
+        moduleName: sunrpc
+        modulesLoadingOrder:
+          - sunrpc
+          - rpcrdma
+          - compat_nfs_ssc
+          - lockd
+          - nfs_acl
+          - auth_rpcgss
+          - nfs
+          - nfsv3
+          - nfsv4
+        args:
+          unload: ["-v", "-r"]
+      inTreeModulesToRemove:
+        - rpcrdma
+        - sunrpc
+      kernelMappings:
+        - regexp: '^.+$'
+          containerImage: "__IMAGE__"
+          # RKE2: the registry in the cluster speaks plain HTTP.
+          registryTLS:
+            insecure: true
+            insecureSkipTLSVerify: true
+          build:
+            buildArgs:
+              - name: VASTNFS_VERSION
+                value: "__VASTNFS_VERSION__"
+            dockerfileConfigMap:
+              name: vastnfs-kmm-build-dockerfile

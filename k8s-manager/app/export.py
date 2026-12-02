@@ -12,10 +12,11 @@ TEMPLATE = r'''#!/usr/bin/env bash
 # SSH_PASS and VMS_SECRET.
 #
 #   ./__FILE__ up          steps 2 to 10: build the cluster, connect VAST, run the demo
-#   ./__FILE__ down        step 11: delete the files, the demo, the drivers and RKE2, then reboot
+#   ./__FILE__ down        step 11: delete the files, the demo, the drivers, the VAST NFS client and RKE2, then reboot
 #   ./__FILE__ all         up, then down
-#   ./__FILE__ 7 8 9       only these steps (2 3 4 5 6 7 8 9 10 11.1 11.2 11.3 11.4 reboot)
+#   ./__FILE__ 7 8 9       only these steps (2 3 4 5 6 6.1 7 8 9 10 11.1 11.2 11.3 11.4 11.5 reboot)
 # options:
+#   --vastnfs              up also runs step 6.1: the VAST NFS multipath client on the workers (KMM)
 #   --yes                  do not ask before installing or deleting
 #   --adopt                step 4 adopts a cluster installed by rke2/rke2.sh instead of installing one
 #   --keep-docker-stopped  step 11.4 leaves Docker stopped (default: --restore-docker)
@@ -37,21 +38,23 @@ NS=__Q_NS__
 PDIR=$K8SM_HOME/profiles/$PROFILE
 export K8SM_STATE=$PDIR/state K8SM_PROFILE_ENV=$PDIR/profile.env K8SM_GENERATED=$PDIR/generated
 export KUBECONFIG=$K8SM_STATE/kubeconfig
-RKE2=$K8SM_HOME/scripts/rke2/rke2.sh VAST=$K8SM_HOME/scripts/vast/vast.sh
+RKE2=$K8SM_HOME/scripts/rke2/rke2.sh VAST=$K8SM_HOME/scripts/vast/vast.sh KMM=$K8SM_HOME/scripts/kmm/kmm.sh
 IPS=(--control-plane "$CP" --worker-1 "$W1" --worker-2 "$W2")
 [ -x "$RKE2" ] && [ -x "$VAST" ] || { echo "k8s-manager not found at $K8SM_HOME. Set K8SM_HOME" >&2; exit 1; }
 umask 077; mkdir -p "$K8SM_STATE" "$K8SM_GENERATED" "$PDIR/logs"
 [ -f "$K8SM_PROFILE_ENV" ] || printf "SSH_USER='%s'\nSSH_PORT='%s'\n" "$SSH_USER" "$SSH_PORT" > "$K8SM_PROFILE_ENV"
 
-YES=0 ADOPT=0 RESTORE=1 STEPS=()
+YES=0 ADOPT=0 RESTORE=1 VASTNFS=0 STEPS=()
 for a in "$@"; do case "$a" in
-  --yes) YES=1;; --adopt) ADOPT=1;; --keep-docker-stopped) RESTORE=0;;
-  up) STEPS+=(2 3 4 5 6 7 8 9 10);; down) STEPS+=(11.1 11.2 11.3 11.4 reboot);;
-  all) STEPS+=(2 3 4 5 6 7 8 9 10 11.1 11.2 11.3 11.4 reboot);;
-  2|3|4|5|6|7|8|9|10|11.1|11.2|11.3|11.4|reboot) STEPS+=("$a");;
-  -h|--help) sed -n '2,17p' "$0"; exit 0;;
+  --yes) YES=1;; --adopt) ADOPT=1;; --keep-docker-stopped) RESTORE=0;; --vastnfs) VASTNFS=1;;
+  up) STEPS+=(2 3 4 5 6 UP61 7 8 9 10);; down) STEPS+=(11.1 11.2 11.3 11.4 11.5 reboot);;
+  all) STEPS+=(2 3 4 5 6 UP61 7 8 9 10 11.1 11.2 11.3 11.4 11.5 reboot);;
+  2|3|4|5|6|6.1|7|8|9|10|11.1|11.2|11.3|11.4|11.5|reboot) STEPS+=("$a");;
+  -h|--help) sed -n '2,18p' "$0"; exit 0;;
   *) echo "unknown argument: $a (see --help)" >&2; exit 1;; esac; done
-[ ${#STEPS[@]} -gt 0 ] || { sed -n '2,17p' "$0"; exit 1; }
+[ ${#STEPS[@]} -gt 0 ] || { sed -n '2,18p' "$0"; exit 1; }
+# Step 6.1 is optional in up and all: only with --vastnfs.
+S2=(); for s in "${STEPS[@]}"; do if [ "$s" = UP61 ]; then [ $VASTNFS = 0 ] || S2+=(6.1); else S2+=("$s"); fi; done; STEPS=("${S2[@]}")
 Y=(); [ $YES = 0 ] || Y=(--yes)
 
 say(){ printf '\n\033[1;34m== %s\033[0m\n' "$*"; }
@@ -85,12 +88,18 @@ s6(){ say "6. Install the CSI and COSI drivers"; ssh_pass
   if [ "$(k get ns vast-csi -o jsonpath='{.metadata.labels.vast-demo/installed}' 2>/dev/null)" = true ] &&
      [ "$(k get ns vast-cosi -o jsonpath='{.metadata.labels.vast-demo/installed}' 2>/dev/null)" = true ]; then ok "both drivers are installed"; return; fi
   "$VAST" preflight; "$VAST" install ${Y[@]+"${Y[@]}"}; }
+s6_1(){ say "6.1 VAST NFS client (KMM)"; ssh_pass
+  "$KMM" preflight; "$KMM" install ${Y[@]+"${Y[@]}"}
+  ok "step 7 adds the multipath mount options to the storage class"; }
 s7(){ say "7. Connect to VAST"; ssh_pass; vms_token
   local a; a=($(vast_args))
   "$VAST" verify csi "${a[@]}" --nfs-policy "$NFS_POLICY" --path "$CSI_PATH"
   "$VAST" verify cosi "${a[@]}" --s3-policy "$S3_POLICY" --path "$COSI_PATH" --s3-scheme "$S3_SCHEME"
-  # The classes cannot be changed once created, so configure only what is missing.
-  if k get storageclass vast-nfs >/dev/null 2>&1; then ok "CSI is configured (storage class vast-nfs)"
+  # Configure only what is missing. CSI is configured again when the VAST NFS client (step 6.1) is loaded on
+  # both workers but the storage class has no multipath options yet.
+  local vn; vn=$(k get nodes -l kmm.node.kubernetes.io/vast-kmm.vastnfs.ready -o name 2>/dev/null | grep -c . || true)
+  if k get storageclass vast-nfs >/dev/null 2>&1 &&
+     { [ "$vn" -lt 2 ] || k get storageclass vast-nfs -o jsonpath='{.mountOptions}' | grep -q remoteports; }; then ok "CSI is configured (storage class vast-nfs)"
   else "$VAST" configure csi "${a[@]}" --nfs-policy "$NFS_POLICY" --path "$CSI_PATH" ${Y[@]+"${Y[@]}"}; fi
   if k get bucketclass vast-s3 >/dev/null 2>&1; then ok "COSI is configured (bucket class vast-s3)"
   else "$VAST" configure cosi "${a[@]}" --s3-policy "$S3_POLICY" --path "$COSI_PATH" --s3-scheme "$S3_SCHEME" ${Y[@]+"${Y[@]}"}; fi; }
@@ -144,7 +153,8 @@ s11_2(){ say "11.2 Clean up the pods, volume and bucket in $NS"
   [ -z "$pv" ] || k wait "pv/$pv" --for=delete --timeout=240s || true
   k delete ns "$NS" --wait=true --timeout=300s; ok "namespace $NS and its VAST data are deleted"; }
 s11_3(){ say "11.3 Remove the CSI and COSI drivers"; ssh_pass; "$VAST" revert ${Y[@]+"${Y[@]}"}; }
-s11_4(){ say "11.4 Uninstall RKE2"; ssh_pass
+s11_4(){ say "11.4 Remove the VAST NFS client (KMM)"; ssh_pass; "$KMM" revert ${Y[@]+"${Y[@]}"}; }
+s11_5(){ say "11.5 Uninstall RKE2"; ssh_pass
   local o=(); [ $RESTORE = 0 ] || o+=(--restore-docker)
   "$RKE2" revert "${IPS[@]}" ${o[@]+"${o[@]}"} ${Y[@]+"${Y[@]}"}; }
 sreboot(){ say "Reboot the VMs"; ssh_pass; "$RKE2" reboot "${IPS[@]}" ${Y[@]+"${Y[@]}"}; }
@@ -158,7 +168,7 @@ set +e
 (
 set -e
 for s in "${STEPS[@]}"; do case "$s" in
-  11.1) s11_1;; 11.2) s11_2;; 11.3) s11_3;; 11.4) s11_4;; reboot) sreboot;; *) "s$s";; esac; done
+  6.1) s6_1;; 11.1) s11_1;; 11.2) s11_2;; 11.3) s11_3;; 11.4) s11_4;; 11.5) s11_5;; reboot) sreboot;; *) "s$s";; esac; done
 say "done: ${STEPS[*]}"
 ) 2>&1 | tee "$LOG"
 rc=${PIPESTATUS[0]}

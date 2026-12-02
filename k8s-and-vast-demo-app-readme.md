@@ -18,6 +18,7 @@ For how it is built, see [k8s-manager/README.md](k8s-manager/README.md).
 - [Profiles and secrets](#profiles-and-secrets)
 - [The steps](#the-steps)
 - [Log tab](#log-tab)
+- [Architecture tab](#architecture-tab)
 - [Start-to-end script](#start-to-end-script)
 - [Presenting the demo](#presenting-the-demo)
 - [Questions](#questions)
@@ -195,6 +196,42 @@ The three nodes with their state, roles, IPs and versions, and a health card per
 | Install the drivers | Installs Helm and both drivers, version 2.7.4. **Does not contact VAST** |
 | Driver status | Shows what is installed |
 
+### 6.1 VAST NFS client (optional)
+
+Replaces the Linux NFS client on the two workers with VAST's multipath NFS client. With the in-tree client, a
+volume uses one TCP connection to one VIP. With the VAST client, it uses several connections (`nconnect=8`)
+spread over every VIP of the pool (`remoteports=`), for more throughput and no single VIP in the data path.
+
+It is installed with **Kernel Module Management (KMM)**, following VAST's KMM package for OpenShift
+([vast-data/openshift-vastnfs-kmm-operator](https://github.com/vast-data/openshift-vastnfs-kmm-operator)),
+adapted for RKE2:
+
+1. cert-manager and the KMM operator (v2.7.0) are installed in the cluster.
+2. A small image registry starts on the control plane (node port 30500). The workers get an RKE2 mirror entry
+   so they can pull from it over HTTP, and `rke2-agent` restarts once on each.
+3. KMM reads the workers' kernel (`uname -r`), builds the VAST NFS client from VAST's source for exactly that
+   kernel inside the cluster, and pushes the image to the registry. The first build takes 10 to 30 minutes.
+4. A KMM worker pod on each worker unloads the in-tree NFS modules and loads VAST's. The page shows **VAST NFS
+   loaded** per worker.
+
+| Button | What it does |
+|---|---|
+| Preflight | Read-only: kernel (Rocky Linux / RHEL 9), Secure Boot off, no NFS mounts on the workers, disk space, the download sites, node port 30500 free |
+| Install the VAST NFS client | Everything above. Locked while the demo pod exists, because its mounted volume blocks swapping the NFS modules |
+| Verify | VAST NFS version on each worker, the storage class mount options, and the NFS mounts with their options |
+| Status | The Module, the KMM pods, the operator and cert-manager |
+| Revert: remove the VAST NFS client | Unloads it from the workers and removes everything install added, the same as step 11.4. Locked while the demo pod exists |
+
+**▾ Collapse all cards** folds the diagrams, the KMM flow and the status card down to their titles, so the
+buttons fit on the screen. **▸ Expand all cards** opens them again. The app remembers the choice.
+
+Install it **before step 7**, or run **Configure CSI** again afterwards: configure adds the multipath mount
+options to the storage class only when both workers run the VAST client. Volumes keep the options they were
+created with, so create the demo pod after that. In the demo pod's Shell tab, `grep nfs /proc/mounts` shows
+`nconnect=8` and `remoteports=`.
+
+After a worker reboots, click **Install** again to load the driver again. It is removed in step 11.4.
+
 ### 7. Connect to VAST
 
 Fill in the VAST settings and click **Save settings**:
@@ -218,8 +255,9 @@ Enter the **VMS token** with **Enter token**. Then for CSI and for COSI:
 2. **Configure**: stores the token in the cluster and creates the classes: storage class `vast-nfs` and
    snapshot class `vast-snapshot` for CSI, bucket class `vast-s3` and access class `vast-s3-key` for COSI.
 
-**Check the settings before Configure.** Kubernetes does not allow these classes to be changed. To change a
-path or policy later, remove the drivers (11.3) and install them again.
+**Check the settings before Configure.** Kubernetes does not allow the classes' settings to be changed. To
+change a path or policy later, remove the drivers (11.3) and install them again. The mount options are the
+exception: Configure CSI can be run again to add or remove the multipath options of step 6.1.
 
 ### 8. Demo pod
 
@@ -235,7 +273,9 @@ A Kubernetes manager for the cluster.
 └───────────┴──────────────────────────────────────────────────────────────────────────────────── ┘
 ```
 
-- **Left menu**: Pods, Volume claims, Persistent volumes, Buckets, Storage classes, Nodes
+- **Left menu**: Pods, Images, Volume claims, Persistent volumes, Buckets, Storage classes, Nodes
+- **Images**: one row per container image the pods use: image, tag, registry, the digest each node pulled,
+  how many pods run it (hover for all of them), and the namespaces and nodes. The filter also matches pod names
 - **Badges**: `CSI` means the pod has a VAST NFS volume, `COSI` that it has VAST bucket keys
 - **Row buttons**: 📄 logs, >_ shell, ↻ restart, 🗑 delete. **Restart and delete work only on the demo pod**
 - **Click a row** for its details: Overview (containers, mounts, volumes), Events, Logs and Shell
@@ -258,6 +298,13 @@ There is **one demo pod per profile**: once created, the button reads **✓ Demo
 **📂 Uploaded files (k8sm-demo/demo-data)** lists the files on the VAST volume and shows the VAST address and
 path it is mounted from. Every command is recorded in the Log tab.
 
+Two more buttons check the VAST NFS client from inside the pod:
+
+| Button | Shows |
+|---|---|
+| 🔀 Multipath + nconnect (k8sm-demo/demo-data) | The mount's `vers`, `proto`, `nconnect`, `remoteports` and VIP (`addr`), the number of NFS connections the kernel lists for it, and `multipath: on` when `remoteports` is set |
+| 🧩 VAST NFS driver version | The VAST NFS client version on the pod's node (for example `4.5.10.hf2`, loaded by KMM), or that the in-tree Linux NFS client is used |
+
 ### 9. Views on VAST
 
 Click **Look up on VAST**. It reads VMS, without changing anything, and shows each Kubernetes object next to
@@ -270,6 +317,17 @@ the VAST object behind it:
 
 It also confirms that the token sees only your tenant. Choose **All VAST volumes and buckets** to include
 claims outside the demo.
+
+**Multipath check**, at the top of the step, needs no token. It reads the demo pod's `/data` inside the pod
+and shows whether KMM's VAST NFS client carries it:
+
+| Status | Means |
+|---|---|
+| multipath active | The node runs the VAST NFS client (version shown), and `/data` is mounted with `nconnect` and `remoteports`. The diagram shows the pod's node connected to every VIP of `remoteports`, and the count of NFS connections the kernel lists for the mount |
+| VAST NFS loaded, not multipath | KMM works, but the volume was created before CSI was configured with the multipath options: configure CSI again (step 7), then recreate the demo pod (11.2, then 8) |
+| single connection | The in-tree Linux NFS client: one connection to one VIP. Install the VAST NFS client in step 6.1 |
+
+**⟳ Check again** reads it again. **All mount options** shows the full option list from `/proc/mounts`.
 
 ### 10. Files + persistence
 
@@ -284,20 +342,21 @@ The top line shows the demo pod, its node, and where `/data` is mounted from: a 
 
 ### 11. Clean up
 
-Four steps, in this order. Each unlocks when the one before is done.
+Five steps, in this order. Each unlocks when the one before is done.
 
 | Step | Deletes | On VAST |
 |---|---|---|
 | 11.1 Delete the uploaded files | Every file in `/data` and every object in the bucket | Files and objects deleted. Views stay |
 | 11.2 Clean up the pods | The demo namespace: pod, bucket access, bucket claim, volume claim | **Views, quota, bucket and data deleted.** Then it checks VMS that the views are gone |
 | 11.3 Remove the drivers | Both drivers, their secrets and classes, the COSI controller, Helm | – |
-| 11.4 Uninstall RKE2 | RKE2 on all three VMs, back to the baseline | – |
+| 11.4 Remove the VAST NFS client | Unloads it from the workers, then removes the registry, the KMM operator, cert-manager and the mirror entries that 6.1 added. Only if 6.1 was used | – |
+| 11.5 Uninstall RKE2 | RKE2 on all three VMs, back to the baseline. Locked while the VAST NFS client is installed | – |
 | Reboot the VMs | Clears what is left in memory | – |
 
-In 11.4, **Restore Docker** starts Docker and the containers that install stopped again. Untick it to leave
+In 11.5, **Restore Docker** starts Docker and the containers that install stopped again. Untick it to leave
 Docker stopped.
 
-**Clean up all four in order** runs them one after another with one confirmation, and stops at the first
+**Clean up all five in order** runs them one after another with one confirmation, and stops at the first
 failure.
 
 Not done by the app, on VAST: leftover `bucket-...` users of failed buckets (Local Users), revoking exposed
@@ -328,6 +387,25 @@ or token.
 copy keeps the files as they were at that moment, and stays after the app restarts and after any clean-up.
 The files are in `k8s-manager/profiles/NAME/logs/DATE-saved-ID/`.
 
+## Architecture tab
+
+The first item of the step list, under **Overview**. It opens without a profile. A diagram shows the whole
+setup: k8s-manager on your computer (browser, local server and its modules, scripts, secrets, profile folder),
+the RKE2 cluster on three VMs, and the VAST cluster (VMS, views, VIP pool), with the connections between them.
+
+It is made for presenting, in 12 steps: the whole picture, the browser, the local server, jobs and logs,
+building the cluster, the CSI and COSI drivers, the VAST NFS client with KMM, the Kubernetes manager, the data
+path, views on VAST, records and replay, and clean-up. Each step highlights its parts and connections, dims
+the rest, and shows three talking points.
+
+| Control | Does |
+|---|---|
+| ◀ Prev / Next ▶, or ← / → / Space / Page Up / Page Down | Previous or next step. A presenter clicker works too |
+| 1 to 12 | Jump to a step. Home and End go to the first and last |
+| ⏵ Auto-play | Next step every 9 seconds, round and round, until ⏸ Pause |
+| Open N. step → | Opens the app step that the presentation step is about |
+| ⛶ Full screen, or F | The diagram and talking points fill the screen |
+
 ## Start-to-end script
 
 Step 1 has **⬇ Download k8sm-NAME.sh**: a bash script with the profile's settings that runs the same steps
@@ -336,7 +414,8 @@ without the app.
 ```bash
 chmod +x k8sm-NAME.sh
 ./k8sm-NAME.sh up          # steps 2 to 10
-./k8sm-NAME.sh down        # step 11: 11.1 to 11.4 and reboot
+./k8sm-NAME.sh up --vastnfs   # also step 6.1, the VAST NFS client
+./k8sm-NAME.sh down        # step 11: 11.1 to 11.5 and reboot
 ./k8sm-NAME.sh all         # up, then down
 ./k8sm-NAME.sh 7 8 9       # only these steps
 ```
@@ -345,7 +424,8 @@ chmod +x k8sm-NAME.sh
 |---|---|
 | `--yes` | Does not ask before installing or deleting |
 | `--adopt` | Step 4 adopts an existing cluster instead of installing one |
-| `--keep-docker-stopped` | Step 11.4 leaves Docker stopped |
+| `--keep-docker-stopped` | Step 11.5 leaves Docker stopped |
+| `--vastnfs` | `up` and `all` also run step 6.1. Step 7 then configures CSI again if the class has no multipath options |
 
 It asks for the SSH password and VMS token, or reads them from `SSH_PASS` and `VMS_SECRET`. Neither is in the
 file. It uses the same profile folder as the app, so its runs appear in the Log tab and the app sees what it

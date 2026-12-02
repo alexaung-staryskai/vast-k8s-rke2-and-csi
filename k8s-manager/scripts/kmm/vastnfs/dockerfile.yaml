@@ -1,0 +1,71 @@
+# From k8s/base/vastnfs-kmm-build-dockerfile.cm.yaml of vast-data/openshift-vastnfs-kmm-operator @ ff40714,
+# changed for RKE2 on Rocky Linux 9. See README.md. KMM builds it with kaniko inside the cluster and passes
+# KERNEL_FULL_VERSION (the node's `uname -r`); kmm.sh passes VASTNFS_VERSION through the Module.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vastnfs-kmm-build-dockerfile
+  namespace: vast-kmm
+  labels:
+    vast-demo/installed: "true"
+data:
+  dockerfile: |
+    # RKE2: Rocky Linux 9 instead of OpenShift's Driver Toolkit (DTK_AUTO).
+    FROM docker.io/rockylinux/rockylinux:9.9 AS builder
+    SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+    # kaniko (KMM's builder) does not export PATH to commands. VAST's download.sh and build.sh look
+    # for python3 and rpmbuild with `which`, which needs PATH in the environment.
+    ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    ARG KERNEL_FULL_VERSION
+    ARG VASTNFS_VERSION
+    WORKDIR /usr/src
+
+    RUN dnf install -y --setopt=install_weak_deps=False xz tar findutils cpio which patch diffutils \
+          rpm-build make gcc bc elfutils-libelf-devel kmod python3 && dnf clean all
+
+    # RKE2: the node's exact kernel packages, from the Rocky Linux archive (vault), or from the current
+    # release if the kernel is that new. Checked against Rocky's signing key before use.
+    RUN K=$KERNEL_FULL_VERSION; R=$(sed -n 's/.*\.el9_\([0-9]*\)\..*/9.\1/p' <<<"$K"); A=${K##*.}; \
+        [ -n "$R" ] || { echo "kernel $K is not a Rocky Linux / RHEL 9 kernel"; exit 1; }; B=; \
+        for b in https://dl.rockylinux.org/vault/rocky/$R https://dl.rockylinux.org/pub/rocky/$R; do \
+          if curl -fsI "$b/AppStream/$A/os/Packages/k/kernel-devel-$K.rpm" >/dev/null; then B=$b; break; fi; done; \
+        [ -n "$B" ] || { echo "no Rocky Linux packages found for kernel $K"; exit 1; }; \
+        echo "kernel packages from $B"; mkdir -p /pkgs; cd /pkgs; \
+        for p in BaseOS:kernel-core BaseOS:kernel-modules-core BaseOS:kernel-modules AppStream:kernel-devel; do \
+          curl -fsSLO "$B/${p%%:*}/$A/os/Packages/k/${p#*:}-$K.rpm"; done; \
+        rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9; rpm -K ./*.rpm; \
+        dnf install -y --setopt=install_weak_deps=False "./kernel-devel-$K.rpm" && dnf clean all; \
+        mkdir -p /kroot; cd /kroot; \
+        for p in kernel-core kernel-modules-core kernel-modules; do rpm2cpio "/pkgs/$p-$K.rpm" | cpio -idm --quiet; done; \
+        mkdir -p "/lib/modules/$K"; [ -e "/lib/modules/$K/build" ] || ln -s "/usr/src/kernels/$K" "/lib/modules/$K/build"; \
+        rm -rf /pkgs
+
+    # VAST's steps: download the VAST NFS source and build it for the target kernel.
+    RUN curl -fsS https://vast-nfs.s3.amazonaws.com/download.sh | bash -s -- --source --version "$VASTNFS_VERSION"; \
+        tar -xf "vastnfs-$VASTNFS_VERSION.tar.xz"; cd "vastnfs-$VASTNFS_VERSION"; \
+        echo "=== building VAST NFS $VASTNFS_VERSION for kernel $KERNEL_FULL_VERSION"; \
+        KVER=$KERNEL_FULL_VERSION ./build.sh bin --no-ofed; \
+        mkdir -p /vroot; n=0; \
+        for r in $(find dist -name 'vastnfs-*.rpm' ! -name '*debug*' ! -name '*.src.rpm'); do \
+          echo "unpacking $r"; rpm2cpio "$r" | (cd /vroot && cpio -idm --quiet); n=$((n+1)); done; \
+        [ $n -gt 0 ] || { echo "the build made no vastnfs RPM"; ls -l dist; exit 1; }
+
+    # The KMM layout: /opt/lib/modules/KERNEL/. The node's own modules are included (as VAST's file does),
+    # because modprobe -d /opt resolves dependencies only inside /opt. RKE2: in-tree modules that VAST NFS
+    # replaces are dropped from that copy, so modprobe can only find VAST's.
+    RUN K=$KERNEL_FULL_VERSION; O=/opt/lib/modules/$K; mkdir -p "$O"; \
+        S=; for d in "/kroot/lib/modules/$K" "/kroot/usr/lib/modules/$K"; do [ -d "$d" ] && { S=$d; break; }; done; \
+        V=; for d in "/vroot/lib/modules/$K/extra/vastnfs" "/vroot/usr/lib/modules/$K/extra/vastnfs"; do [ -d "$d" ] && { V=$d; break; }; done; \
+        [ -n "$S" ] && [ -n "$V" ] || { echo "kernel or VAST NFS modules not found"; exit 1; }; \
+        cp -a "$S/kernel" "$O/"; for f in "$S"/modules.builtin* "$S"/modules.order; do [ -e "$f" ] && cp -a "$f" "$O/"; done; \
+        mkdir -p "$O/extra"; cp -a "$V" "$O/extra/"; \
+        for m in $(find "$O/extra/vastnfs" -name '*.ko*'); do b=$(basename "$m"); b=${b%%.ko*}; \
+          find "$O/kernel" \( -name "$b.ko" -o -name "$b.ko.*" \) -delete; done; \
+        depmod -b /opt "$K"; \
+        echo "=== VAST NFS modules"; find "$O/extra" -name '*.ko*' | sed "s|$O/||"; \
+        modinfo -b /opt -k "$K" -F version sunrpc || true
+
+    FROM docker.io/rockylinux/rockylinux:9.9-minimal
+    ARG KERNEL_FULL_VERSION
+    # KMM copies the modules out of this image with cp, which the minimal image has.
+    COPY --from=builder /opt/lib/modules /opt/lib/modules

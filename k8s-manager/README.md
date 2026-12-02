@@ -28,17 +28,19 @@ profiles, clusters and logs are kept.
 
 | Step | What it does | Runs |
 |---|---|---|
+| Architecture | A diagram of the app and what it drives, presented step by step with highlights | – |
 | 1 Targets | The three VM IPs, SSH user and options, saved as a profile | – |
 | 2 Reach the VMs | Ping, SSH port and API port of each VM; then SSH login and sudo | `rke2.sh login` |
 | 3 RKE2 preflight | Read-only checks on every node | `rke2.sh preflight` |
 | 4 Install RKE2 | Installs the cluster, or adopts one that `rke2/rke2.sh` installed | `rke2.sh install` / `adopt` |
 | 5 Cluster status | Nodes and pods per namespace | Kubernetes API |
 | 6 Install CSI + COSI | Helm and both drivers. Does not contact VAST | `vast.sh preflight` / `install` |
+| 6.1 VAST NFS client | Optional: VAST's multipath NFS client on the workers, built and loaded by Kernel Module Management (KMM) | `kmm.sh preflight` / `install` / `verify` |
 | 7 Connect to VAST | Verify and configure each driver with its own path | `vast.sh verify` / `configure` |
 | 8 Demo pod | A Kubernetes manager: pods, volume claims, buckets, classes and nodes, with logs, shell, restart and delete. Creates the demo pod | Kubernetes API |
 | 9 Views on VAST | Shows the VAST view and quota behind each volume, and the bucket view behind each bucket | VMS API, read-only |
 | 10 Files + persistence | Upload to the volume and the bucket, restart the pod, list the files from the new pod | Kubernetes API |
-| 11 Clean up | 11.1 the uploaded files and bucket objects; 11.2 pods, volumes and buckets; 11.3 drivers; 11.4 RKE2, then reboot. Each unlocks when the one before is done | Kubernetes API, `vast.sh revert`, `rke2.sh revert` / `reboot` |
+| 11 Clean up | 11.1 the uploaded files and bucket objects; 11.2 pods, volumes and buckets; 11.3 drivers; 11.4 the VAST NFS client; 11.5 RKE2, then reboot. Each unlocks when the one before is done | Kubernetes API, `vast.sh revert`, `kmm.sh revert`, `rke2.sh revert` / `reboot` |
 | Log | Every execution with its full output: a list on the left, the selected output on the right | – |
 
 Each step says what it shows, has a **Show result** button with the full output, and shows the exact script
@@ -96,7 +98,7 @@ the same way.
 |---|---|---|
 | `app/` | The server (FastAPI) | Yes |
 | `web/` | The page: plain HTML, CSS and JavaScript, no build step | Yes |
-| `scripts/` | The script copies | Yes |
+| `scripts/` | The script copies, and `kmm/` for the VAST NFS client (see `scripts/CHANGES.md`) | Yes |
 | `profiles/NAME/` | `profile.json`, `state/` (kubeconfig, known hosts), `generated/` (driver YAML), `logs/` | No |
 | `.venv/` | Python packages | No |
 

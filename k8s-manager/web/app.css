@@ -265,3 +265,70 @@ table.k td:first-child { min-width: 220px; }
 .mail-list, .mail-read { min-height: 0; overflow: hidden; }
 .mail-body { min-height: 0; overflow: auto; }
 .mail-head { flex: none; max-height: 55%; overflow: auto; }
+
+/* 6.1 VAST NFS client (KMM) */
+.flow { display: flex; flex-wrap: wrap; gap: 6px; align-items: stretch; margin: 6px 0 4px; }
+.flow-step { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: .88em; }
+.flow-step .flow-n { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: #eceff3; color: var(--muted); font-size: .8em; font-weight: 700; }
+.flow-step.done { border-color: var(--ok); }
+.flow-step.done .flow-n { background: var(--ok); color: #fff; }
+.flow-step.run { border-color: var(--run); animation: flowpulse 1.4s ease-in-out infinite; }
+.flow-step.run .flow-n { background: var(--run); color: #fff; }
+.flow-arrow { align-self: center; color: var(--muted); }
+@keyframes flowpulse { 50% { box-shadow: 0 0 0 4px #efe9fd; } }
+.nfsdiag { width: 100%; height: auto; display: block; }
+.nfsdiag .box { fill: #fff; stroke: var(--top); stroke-width: 2; }
+.nfsdiag .vip { fill: var(--info-bg); stroke: var(--brand); stroke-width: 1.5; }
+.nfsdiag .lbl { font-size: 12px; fill: var(--ink); font-family: inherit; }
+.nfsdiag .ttl { font-size: 13px; font-weight: 700; fill: var(--ink); }
+.nfsdiag .ln { stroke: var(--muted); stroke-width: 1.4; }
+.nfsdiag .ln.mp { stroke: var(--brand); }
+.nfsdiag .ln.mp.live { stroke-dasharray: 6 4; animation: nfsflow 1.2s linear infinite; }
+@keyframes nfsflow { to { stroke-dashoffset: -20; } }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; align-items: center; }
+.optlist { display: flex; flex-wrap: wrap; gap: 4px; }
+.fold-bar { justify-content: flex-end; margin-bottom: 8px; }
+.foldable.folded .card > :not(h2) { display: none; }
+.foldable.folded .card h2 { margin: 0; }
+.foldable.folded .card { padding: 12px 18px; }
+/* Pod manager: Images */
+table.k.imgs td { white-space: normal; }
+.k.imgs .tagc { overflow-wrap: anywhere; display: inline-block; max-width: 210px; }
+.k.imgs .podc { display: block; max-width: 230px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+pre.wrap { white-space: pre-wrap; word-break: break-all; margin: 6px 0; }
+.card-head h2 { margin: 0; }
+
+/* Architecture */
+.arch-stage { padding: 14px; }
+.arch-stage:fullscreen { background: var(--bg); padding: 2vh 3vw; display: flex; flex-direction: column; justify-content: center; font-size: 20px; overflow: auto; }
+.arch-stage:fullscreen .arch-svg { max-height: 66vh; }
+.arch-svg { width: 100%; height: auto; display: block; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+.arch-svg .frame { fill: #f8fafc; stroke: #d5dbe5; stroke-dasharray: 5 4; }
+.arch-svg .frame-t { font-size: 13px; font-weight: 700; fill: var(--muted); letter-spacing: .04em; text-transform: uppercase; }
+.arch-svg .part > rect { fill: #fff; stroke: #26324a; stroke-width: 1.6; }
+.arch-svg .part.big > rect { fill: #f3f6fd; }
+.arch-svg .part.sub > rect { fill: #fff; stroke: #9db3e8; stroke-width: 1.2; }
+.arch-svg .pill { fill: var(--info-bg) !important; stroke: var(--brand) !important; stroke-width: 1.2 !important; }
+.arch-svg .t { font-size: 14px; font-weight: 700; fill: var(--ink); }
+.arch-svg .l { font-size: 12px; fill: #3f4a5c; }
+.arch-svg .f { font-size: 12px; font-weight: 700; fill: var(--brand-dark); font-family: var(--mono); }
+.arch-svg .el { font-size: 11.5px; fill: var(--muted); paint-order: stroke; stroke: #f8fafc; stroke-width: 4px; }
+.arch-svg .ln { fill: none; stroke: #8f9bb0; stroke-width: 1.6; }
+.arch-svg .arrowhead { fill: #8f9bb0; }
+.arch-svg .edge.dash .ln { stroke-dasharray: 5 4; }
+.arch-svg .part { transition: opacity .35s ease; }
+.arch-svg.focus .part:not(.on) { opacity: .16; }
+.arch-svg.focus .part.on > rect { stroke: var(--brand); stroke-width: 3; filter: drop-shadow(0 2px 6px rgba(50, 108, 229, .35)); }
+.arch-svg .part.edge.on .ln { stroke: var(--brand); stroke-width: 2.6; stroke-dasharray: 8 5; animation: nfsflow 1s linear infinite; }
+.arch-svg .part.edge.on .el { fill: var(--brand-dark); font-weight: 700; }
+.arch-caption { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 4px; }
+.arch-caption h2 { margin: 8px 0; }
+.arch-points { margin: 4px 0 10px; padding-left: 20px; line-height: 1.6; min-height: 5.2em; }
+.arch-points li { animation: archin .4s ease both; }
+.arch-points li:nth-child(2) { animation-delay: .12s; }
+.arch-points li:nth-child(3) { animation-delay: .24s; }
+@keyframes archin { from { opacity: 0; transform: translateY(4px); } }
+.arch-controls { flex-wrap: wrap; gap: 8px; }
+.arch-dots { display: flex; gap: 4px; }
+.dot-btn { width: 26px; height: 26px; border-radius: 50%; border: 1px solid var(--line); background: #fff; color: var(--muted); font-size: .78em; cursor: pointer; }
+.dot-btn.cur { background: var(--brand); border-color: var(--brand); color: #fff; }

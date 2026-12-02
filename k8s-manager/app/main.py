@@ -183,6 +183,13 @@ VAST = {
     "vast.configure.cosi": ("configure", "cosi", "Configure COSI", "configure"),
     "vast.revert": ("revert", None, "Remove the CSI and COSI drivers", "revert"),
 }
+KMM = {  # VAST NFS client through Kernel Module Management: scripts/kmm/kmm.sh
+    "kmm.preflight": ("preflight", "VAST NFS client preflight checks", None),
+    "kmm.install": ("install", "Install the VAST NFS client (KMM)", "install"),
+    "kmm.verify": ("verify", "Verify the VAST NFS client", None),
+    "kmm.status": ("status", "VAST NFS client status", None),
+    "kmm.revert": ("revert", "Remove the VAST NFS client (KMM)", "revert"),
+}
 
 
 def build(name, action, opts):
@@ -223,6 +230,10 @@ def build(name, action, opts):
         if word:
             args.append("--yes")
         script = "vast/vast.sh"
+    elif action in KMM:
+        cmd, title, word = KMM[action]
+        args = [cmd] + (["--yes"] if word else [])
+        script = "kmm/kmm.sh"
     else:
         raise HTTPException(400, "unknown action")
     if word and opts.get("confirm") != word:
@@ -356,6 +367,12 @@ async def demo_create(name: str):
 def demo_files(name: str):
     p = profiles.load(name)
     return demo.files(name, p["demo_namespace"])
+
+
+@app.get("/api/demo/{name}/nfs")
+def demo_nfs(name: str):
+    p = profiles.load(name)
+    return demo.nfs_path(name, p["demo_namespace"])
 
 
 @app.post("/api/demo/{name}/upload")

@@ -153,6 +153,9 @@ revert(){
     pv=$(root control-plane "sh -c 'test -e /var/lib/vast-demo && echo yes || echo no'") || die "cannot check for the VAST drivers; nothing was changed"
     [ "$pv" = no ] || die "the VAST drivers are still installed. Run vast/vast.sh revert first, so that no buckets or volumes are left behind on VAST"
   fi
+  if [ $FORCE = 0 ]; then for n in $list; do
+    pv=$(root "$n" "sh -c 'test -e /var/lib/vast-kmm && echo yes || echo no'" </dev/null) || die "cannot check $n for the VAST NFS client; nothing was changed"
+    [ "$pv" = no ] || die "the VAST NFS client (KMM) is still installed on $n. Run kmm/kmm.sh revert first"; done; fi
   confirm "This removes RKE2 and everything in it from: $list.$( [ -n "$RD" ] || echo " Docker and containerd will be left stopped there.")" revert
   if [ "$NODE" != all ]; then
     say "draining $NODE"

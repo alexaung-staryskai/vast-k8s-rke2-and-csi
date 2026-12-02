@@ -584,6 +584,26 @@ keep working while you do it.
 Revert refuses while VAST volumes, snapshots or buckets exist, so nothing is left behind on VAST.
 Run it before `rke2.sh revert`, which refuses while the drivers are installed.
 
+### Optional: VAST NFS multipath client (KMM)
+
+VAST's multipath NFS client spreads each volume over several connections and every VIP of the pool
+(`nconnect`, `remoteports`). On RKE2 it is installed with Kernel Module Management, following VAST's
+[KMM package for OpenShift](https://github.com/vast-data/openshift-vastnfs-kmm-operator), adapted for RKE2.
+The scripts are in k8s-manager:
+
+```bash
+# Use the cluster and SSH settings of the scripts above:
+export K8SM_STATE=$PWD/rke2/state K8SM_PROFILE_ENV=$PWD/rke2/config.local.env
+./k8s-manager/scripts/kmm/kmm.sh preflight
+./k8s-manager/scripts/kmm/kmm.sh install          # 10 to 30 minutes; no pod may use an NFS volume on the workers
+./k8s-manager/scripts/kmm/kmm.sh verify
+./k8s-manager/scripts/vast/vast.sh configure csi ...   # the k8s-manager copy adds the multipath mount options
+./k8s-manager/scripts/kmm/kmm.sh revert           # before rke2.sh revert
+```
+
+`K8SM_PROFILE_ENV` names the file with your `SSH_USER`; leave it out if you have no `config.local.env`. The steps by hand are in
+[all-manual-guide.md](all-manual-guide.md), section 8.5, and the app's step 6.1 runs them from a web page.
+
 ### Share with clients
 
 Only some of the generated files are meant for clients:

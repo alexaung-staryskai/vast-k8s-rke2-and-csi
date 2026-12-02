@@ -112,6 +112,18 @@ def _owner(pod):
     return "", ""
 
 
+def _images(pod):
+    """Each container's image, and the digest the node actually pulled (from the container status)."""
+    ids = {x.name: x.image_id or "" for x in (pod.status.container_statuses or []) + (pod.status.init_container_statuses or [])}
+    out = []
+    for init, cs in ((True, pod.spec.init_containers or []), (False, pod.spec.containers or [])):
+        for c in cs:
+            d = ids.get(c.name, "")
+            out.append({"container": c.name, "image": c.image or "", "init": init,
+                        "digest": d.split("@", 1)[1] if "@" in d else ""})
+    return out
+
+
 def pods(p, ns=None):
     c = core(p)
     items = (c.list_namespaced_pod(ns, _request_timeout=15) if ns else
@@ -141,6 +153,7 @@ def pods(p, ns=None):
             "node": pod.spec.node_name or "", "ip": pod.status.pod_ip or "",
             "owner_kind": kind, "owner": owner, "csi": csi, "cosi": cosi,
             "containers": [x.name for x in pod.spec.containers],
+            "images": _images(pod),
         })
     rows.sort(key=lambda r: (r["namespace"], r["name"]))
     return rows
@@ -251,6 +264,20 @@ def write_file(p, ns, pod, container, path, data: bytes):
         raise KubeError((err or out or f"exit {rc}").strip())
 
 
+# KMM puts this label on a node once the Module vast-kmm/vastnfs is loaded there.
+VASTNFS_READY = "kmm.node.kubernetes.io/vast-kmm.vastnfs.ready"
+
+
+def nfs_mount_options(p):
+    """Mount options of the vast-nfs storage class, or None if there is no such class."""
+    try:
+        return list(storage(p).read_storage_class("vast-nfs", _request_timeout=15).mount_options or [])
+    except ApiException as e:
+        if e.status == 404:
+            return None
+        raise
+
+
 def nodes(p):
     rows = []
     for n in core(p).list_node(_request_timeout=15).items:
@@ -259,7 +286,8 @@ def nodes(p):
         ip = next((a.address for a in n.status.addresses or [] if a.type == "InternalIP"), "")
         rows.append({"name": n.metadata.name, "status": "Ready" if ready == "True" else "NotReady",
                      "roles": ",".join(sorted(roles)) or "worker", "version": n.status.node_info.kubelet_version,
-                     "ip": ip, "os": n.status.node_info.os_image, "age": age(n.metadata.creation_timestamp)})
+                     "ip": ip, "os": n.status.node_info.os_image, "age": age(n.metadata.creation_timestamp),
+                     "vastnfs": VASTNFS_READY in (n.metadata.labels or {}), "kernel": n.status.node_info.kernel_version})
     return rows
 
 
@@ -365,6 +393,8 @@ def summary(p):
             "csi_ns": lambda: labeled(p, "ns", "vast-csi"),
             "cosi_ns": lambda: labeled(p, "ns", "vast-cosi"),
             "demo": lambda: demo_exists(p),
+            "kmm_ns": lambda: labeled(p, "ns", "vast-kmm"),
+            "nfsopts": lambda: nfs_mount_options(p),
         }
         with ThreadPoolExecutor(max_workers=len(calls)) as ex:
             fut = {k: ex.submit(f) for k, f in calls.items()}
@@ -388,6 +418,8 @@ def summary(p):
         out["buckets"] = [b["metadata"]["name"] for b in cosi.get("buckets", [])]
         out["namespaces"] = r["ns"]
         out["demo_exists"] = r["demo"]
+        out["kmm_installed"] = r["kmm_ns"]
+        out["nfs_mount_options"] = r["nfsopts"]
     except Exception as e:  # noqa: BLE001 - shown to the user
         out["error"] = str(getattr(e, "reason", "") or e)[:300]
     return out

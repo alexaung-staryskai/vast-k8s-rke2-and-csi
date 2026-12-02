@@ -10,6 +10,9 @@ storageClasses:
     viewPolicy: "__NFS_POLICY__"
     storagePath: "__PATH__/csi"
     setDefaultStorageClass: false
+    # Filled in by configure: [] with the in-tree NFS client, or the VAST NFS multipath options
+    # (nconnect, remoteports over the VIP pool) when kmm/kmm.sh installed the VAST NFS client.
+    mountOptions: __NFS_MOUNT_OPTIONS__
 snapshotClasses:
   vast-snapshot:
     secretName: vast-mgmt

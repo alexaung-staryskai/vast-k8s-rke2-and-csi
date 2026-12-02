@@ -158,6 +158,53 @@ def demo_pod(p, ns):
     return (running or rows or [None])[0]
 
 
+def _expand_ports(spec):
+    """remoteports=A-B~C: the VIPs the VAST NFS client spreads one mount over."""
+    import ipaddress
+    out = []
+    for part in spec.split("~"):
+        a, _, b = part.partition("-")
+        try:
+            lo, hi = ipaddress.ip_address(a), ipaddress.ip_address(b or a)
+        except ValueError:
+            continue
+        while lo <= hi and len(out) < 256:
+            out.append(str(lo))
+            lo += 1
+    return out
+
+
+def nfs_path(p, ns):
+    """How the demo pod's volume is mounted: the NFS client, its options and its connections. Read inside the pod."""
+    pod = demo_pod(p, ns)
+    if not pod or pod["status"] != "Running":
+        return {"pod": pod}
+    script = ("echo '#mount'; grep ' /data ' /proc/mounts; "
+              "echo '#version'; cat /sys/module/sunrpc/parameters/nfs_bundle_version 2>/dev/null; "
+              "echo '#xprt'; awk '/^device /{f=index($0,\" mounted on /data with fstype nfs\")>0} f && $1==\"xprt:\"{print}' /proc/self/mountstats")
+    rc, out, err = kube.exec_(p, ns, pod["name"], "shell", ["sh", "-c", script], timeout=30)
+    part, mount, version, xprt = "", "", "", []
+    for line in out.splitlines():
+        if line.startswith("#"):
+            part = line[1:]
+        elif part == "mount" and line.strip():
+            mount = line
+        elif part == "version" and line.strip():
+            version = line.strip()
+        elif part == "xprt" and line.strip():
+            xprt.append(" ".join(line.split()[1:3]))      # protocol and local port
+    f = mount.split()
+    opts = f[3].split(",") if len(f) > 3 else []
+    kv = dict(o.split("=", 1) if "=" in o else (o, "") for o in opts)
+    vips = _expand_ports(kv.get("remoteports", "")) if kv.get("remoteports") not in (None, "", "dns") else []
+    server = f[0].rsplit(":", 1)[0] if f else ""
+    mode = "multipath" if "remoteports" in kv else "nconnect" if int(kv.get("nconnect", "1") or 1) > 1 else "single"
+    return {"pod": pod, "error": err.strip() if rc else "", "mounted": bool(mount), "device": f[0] if f else "",
+            "server": server, "fstype": f[2] if len(f) > 2 else "", "options": opts, "vers": kv.get("vers", ""),
+            "proto": kv.get("proto", ""), "nconnect": int(kv.get("nconnect", "1") or 1), "remoteports": kv.get("remoteports", ""),
+            "vips": vips, "vastnfs": version, "transports": xprt, "mode": mode}
+
+
 def files(p, ns):
     pod = demo_pod(p, ns)
     if not pod or pod["status"] != "Running":

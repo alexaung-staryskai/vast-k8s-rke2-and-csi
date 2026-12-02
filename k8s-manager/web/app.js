@@ -84,12 +84,14 @@ const S = {
 };
 
 const STEPS = [
+  { id: "arch", n: "◈", t: "Architecture", g: "Overview" },
   { id: "targets", n: "1", t: "Targets", g: "Cluster" },
   { id: "ping", n: "2", t: "Reach the VMs" },
   { id: "preflight", n: "3", t: "RKE2 preflight" },
   { id: "install", n: "4", t: "Install RKE2" },
   { id: "cluster", n: "5", t: "Cluster status" },
   { id: "drivers", n: "6", t: "Install CSI + COSI", g: "VAST" },
+  { id: "kmm", n: "6.1", t: "VAST NFS client" },
   { id: "vast", n: "7", t: "Connect to VAST" },
   { id: "pods", n: "8", t: "Demo pod", g: "Demo" },
   { id: "views", n: "9", t: "Views on VAST" },
@@ -104,7 +106,8 @@ function stepOfAction(a) {
   if (["rke2.install", "rke2.adopt", "rke2.kubeconfig"].includes(a)) return "install";
   if (a === "rke2.status") return "cluster";
   if (a.startsWith("vast.verify") || a.startsWith("vast.configure")) return "vast";
-  if (["rke2.revert", "rke2.reboot", "vast.revert"].includes(a) || a.startsWith("cleanup.")) return "cleanup";
+  if (["rke2.revert", "rke2.reboot", "vast.revert", "kmm.revert"].includes(a) || a.startsWith("cleanup.")) return "cleanup";
+  if (a.startsWith("kmm.")) return "kmm";
   if (a.startsWith("vast.")) return "drivers";
   if (a === "demo.create") return "pods";
   return "";
@@ -119,6 +122,7 @@ function doneOf(id) {
     case "install": return !!st.api;
     case "cluster": return !!(st.api && st.nodes && st.nodes.length === 3 && st.nodes.every((n) => n.status === "Ready"));
     case "drivers": return !!(st.csi_installed && st.cosi_installed);
+    case "kmm": { const w = workersOf(st); return w.length > 0 && w.every((n) => n.vastnfs); }
     case "vast": return !!(st.csi_configured && st.cosi_configured);
     case "pods": return !!(S.demoPod && S.demoPod.status === "Running");
     case "views": return !!(S.views && S.views.volumes.some((v) => v.views.length));
@@ -128,10 +132,10 @@ function doneOf(id) {
 }
 function lockOf(id) {
   const st = S.state;
-  if (id === "targets") return "";
+  if (id === "targets" || id === "arch") return "";
   if (id === "log") return S.saved ? "" : "Save a profile first";
   if (!S.saved) return "Save the targets in step 1 first";
-  if (["cluster", "drivers", "pods", "views", "files"].includes(id) && !st.api)
+  if (["cluster", "drivers", "kmm", "pods", "views", "files"].includes(id) && !st.api)
     return st.kubeconfig ? "The cluster does not answer. " + (st.error || "") : "Install RKE2 (step 4) or adopt an existing cluster first";
   if (id === "vast" && !(st.csi_installed || st.cosi_installed)) return "Install the drivers (step 6) first";
   if (id === "views" && !(st.csi_configured || st.cosi_configured)) return "Connect to VAST (step 7) first";
@@ -168,9 +172,9 @@ function lockBox(id) {
 function renderMain() {
   clearInterval(S.refresher); S.refresher = null;
   const m = $("main"); m.replaceChildren();
-  if (!S.prof && S.step !== "targets") { S.step = "targets"; }
+  if (!S.prof && !["targets", "arch"].includes(S.step)) { S.step = "targets"; }
   const fn = { targets: vTargets, ping: vPing, preflight: vPreflight, install: vInstall, cluster: vCluster,
-    drivers: vDrivers, vast: vVast, pods: vPods, views: vViews, files: vFiles, cleanup: vCleanup, log: vLog }[S.step];
+    drivers: vDrivers, kmm: vKmm, vast: vVast, pods: vPods, views: vViews, files: vFiles, cleanup: vCleanup, log: vLog, arch: vArch }[S.step];
   m.append(...[].concat(fn()).filter(Boolean));
 }
 
@@ -394,13 +398,13 @@ async function refreshState() {
   try {
     const [st, last, sec] = await Promise.all([api("GET", `/api/state/${S.profile}`), api("GET", `/api/last/${S.profile}`),
       api("GET", `/api/secrets/${S.profile}`)]);
-    const sig = (x, l, c) => JSON.stringify([{ ...x, nodes: (x.nodes || []).map((n) => n.name + n.status) }, l, c]);
+    const sig = (x, l, c) => JSON.stringify([{ ...x, nodes: (x.nodes || []).map((n) => n.name + n.status + n.vastnfs) }, l, c]);
     const changed = sig(st, last.last, sec) !== sig(S.state, S.last, S.secrets);
     S.state = st; S.last = last.last; S.running = last.running; S.secrets = sec;
     if (!S.job && last.running) { openJob(last.running.id); }
     updateTop();
     syncActions();
-    if (changed && !["targets", "vast", "pods", "files", "log"].includes(S.step)) renderMain();
+    if (changed && !["targets", "vast", "pods", "files", "log", "arch"].includes(S.step)) renderMain();
   } catch (e) { /* the next poll retries */ }
 }
 function updateTop() {
@@ -550,6 +554,83 @@ function vDrivers() {
       actionRow("Driver status", "vast.status", { ghost: true })));
 }
 
+// ---------- 6.1 VAST NFS client (KMM)
+const workersOf = (st) => (st.nodes || []).filter((n) => !/control-plane|master/.test(n.roles));
+function svg(tag, attrs, ...kids) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, v);
+  for (const kid of kids) if (kid) el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  return el;
+}
+// Like the VAST picture: the in-tree client uses one connection to one VIP, the VAST client spreads over all VIPs.
+function nfsDiagram(multi, live) {
+  const vips = 4, W = 420, H = 190, ys = [...Array(vips).keys()].map((i) => 34 + i * 38);
+  const g = svg("svg", { viewBox: `0 0 ${W} ${H}`, class: "nfsdiag", role: "img",
+    "aria-label": multi ? "VAST NFS client: connections from each worker to every VIP" : "In-tree NFS client: one connection to one VIP" });
+  g.append(svg("text", { x: 10, y: 16, class: "ttl" }, "VAST cluster (VIP pool)"), svg("text", { x: W - 10, y: 16, class: "ttl", "text-anchor": "end" }, "Kubernetes workers"));
+  const wy = [52, 128];
+  for (const a of wy) for (const [i, y] of ys.entries()) {
+    if (!multi && (wy.indexOf(a) !== i)) continue;
+    g.append(svg("line", { x1: 120, y1: y + 12, x2: W - 130, y2: a + 18, class: "ln" + (multi ? " mp" + (live ? " live" : "") : "") }));
+  }
+  ys.forEach((y, i) => { g.append(svg("rect", { x: 10, y, width: 110, height: 26, rx: 4, class: "vip" }), svg("text", { x: 65, y: y + 17, class: "lbl", "text-anchor": "middle" }, `VIP ${i + 1}`)); });
+  wy.forEach((y, i) => { g.append(svg("rect", { x: W - 130, y, width: 120, height: 36, rx: 4, class: "box" }), svg("text", { x: W - 70, y: y + 22, class: "lbl", "text-anchor": "middle" }, `worker-${i + 1}`)); });
+  return g;
+}
+function vKmm() {
+  const st = S.state, workers = workersOf(st);
+  const loaded = workers.filter((n) => n.vastnfs).length, all = workers.length > 0 && loaded === workers.length;
+  const opts = st.nfs_mount_options, multi = (opts || []).some((o) => o.startsWith("remoteports="));
+  const running = jobRunning() && runningAction() === "kmm.install";
+  const steps = ["Node kernel version", "KMM Module", "Kernel map match", "Build module image", "Push to registry", "Worker pod", "modprobe VAST NFS", "VAST NFS available"];
+  const flow = h("div", { class: "flow" }, ...steps.flatMap((t, i) => [i ? h("span", { class: "flow-arrow", text: "→" }) : null,
+    h("div", { class: "flow-step" + (all ? " done" : running ? " run" : "") }, h("span", { class: "flow-n", text: all ? "✓" : String(i + 1) }), t)]));
+  const nodeRows = workers.length ? workers.map((n) => h("div", { class: "row" }, h("b", { text: n.name }),
+    h("span", { class: "mono small muted", text: n.kernel || "" }),
+    n.vastnfs ? chip("ok", "VAST NFS loaded") : chip("off", "in-tree NFS client"))) : [h("span", { class: "muted", text: "No workers found." })];
+  const optView = opts === null || opts === undefined ? chip("off", "no storage class vast-nfs yet (step 7)")
+    : multi ? h("div", { class: "optlist" }, chip("ok", "multipath"), ...opts.map((o) => h("span", { class: "mono small", text: o })))
+    : chip(all ? "warn" : "off", all ? "plain NFS: configure CSI again in step 7" : "plain NFS mount options");
+  const lock = st.demo_exists ? "Delete the demo pod first (11.2): its VAST volume is mounted on a worker, which blocks swapping the NFS modules" : "";
+  const kmmIn = !!st.kmm_installed || loaded > 0;
+  const revLock = !kmmIn ? "Nothing to remove: the VAST NFS client is not installed" : st.demo_exists ? "Delete the demo pod first (11.2): its VAST volume is mounted on a worker" : "";
+  // The explanation and status cards fold to their titles; the choice is remembered.
+  const folded = localStorage.getItem("k8sm-kmm-folded") === "1";
+  const info = h("div", { class: "foldable" + (folded ? " folded" : "") });
+  const foldBtn = h("button", { class: "btn ghost small", text: folded ? "▸ Expand all cards" : "▾ Collapse all cards", onclick: () => {
+    const f = info.classList.toggle("folded");
+    localStorage.setItem("k8sm-kmm-folded", f ? "1" : "0");
+    foldBtn.textContent = f ? "▸ Expand all cards" : "▾ Collapse all cards";
+  } });
+  return page("6.1 VAST NFS client (optional)",
+    "Replaces the Linux NFS client on the workers with VAST's multipath NFS client, using Kernel Module Management (KMM): KMM builds the driver for the workers' exact kernel inside the cluster and loads it on every worker. Based on VAST's KMM package for OpenShift, adapted for RKE2.",
+    "one volume uses many connections to all VIPs of the pool, instead of one connection to one VIP: more throughput, and no single VIP in the data path.",
+    lockBox("kmm"),
+    h("div", { class: "row fold-bar" }, foldBtn),
+    (info.append(h("div", { class: "grid2" },
+      h("div", { class: "card" }, h("h2", {}, "In-tree NFS client  ", chip(multi ? "off" : "info", "one connection")), nfsDiagram(false, false)),
+      h("div", { class: "card" }, h("h2", {}, "VAST NFS client  ", chip(multi ? "ok" : "info", "nconnect + remoteports")), nfsDiagram(true, multi))),
+    h("div", { class: "card" }, h("h2", { text: "How KMM loads it" }), flow,
+      h("p", { class: "muted small", text: "cert-manager and the KMM operator are installed first. The image goes to a small registry on the control plane (node port 30500), which the workers pull from over HTTP." })),
+    h("div", { class: "card" }, h("h2", {}, "Status  ", all ? chip("ok", `loaded on ${loaded} of ${workers.length} workers`) : chip("off", `${loaded} of ${workers.length} workers`)),
+      h("div", { class: "kv" }, ...nodeRows.flatMap((r) => [r, h("span")]).slice(0, -1)),
+      h("p", {}, h("b", { text: "Storage class vast-nfs: " }), optView))), info),
+    h("div", { class: "card" },
+      lock && !all ? h("div", { class: "lockbox", text: "🔒 " + lock }) : null,
+      actionRow("Preflight", "kmm.preflight", { ghost: true }), h("p"),
+      actionRow("Install the VAST NFS client", "kmm.install", { word: "install", disabled: lock || (all ? "Already loaded on all workers. Install again only after a worker rebooted" : ""),
+        lines: [`On ${S.prof.worker_1} and ${S.prof.worker_2}: the in-tree NFS modules are replaced by the VAST NFS client, and rke2-agent restarts once.`,
+          "Adds cert-manager, the KMM operator and a registry to the cluster. The first build takes 10 to 30 minutes."] }), h("p"),
+      actionRow("Verify", "kmm.verify", { ghost: true }), h("p"),
+      actionRow("Status", "kmm.status", { ghost: true }), h("p"),
+      actionRow("Revert: remove the VAST NFS client", "kmm.revert", { word: "revert", danger: true, disabled: revLock,
+        lines: [`Unloads the VAST NFS client from ${S.prof.worker_1} and ${S.prof.worker_2}; they use the in-tree NFS client again at the next mount.`,
+          "Removes the registry, the KMM operator, cert-manager and the registry mirror that install added. The same as step 11.4."] })),
+    all && !multi && st.csi_installed ? h("div", { class: "notice warn" }, "The driver is loaded. Now run Configure CSI again in step 7, so new volumes mount with the multipath options. ",
+      h("button", { class: "btn small", text: "Go to step 7 →", onclick: () => go("vast") })) : null,
+    h("div", { class: "notice info", text: "Volumes keep the mount options they were created with: create the demo pod (step 8) after configuring CSI. In the pod's Shell tab, `grep nfs /proc/mounts` shows nconnect and remoteports. To remove it: Revert above, or step 11.4. Afterwards, configure CSI again to drop the multipath options." }));
+}
+
 // ---------- 7 vast
 function vVast() {
   const p = S.prof, st = S.state;
@@ -585,11 +666,14 @@ function vVast() {
         (btn("Verify for CSI", "vast.verify.csi", null, true)), h("p"), (btn("Configure CSI", "vast.configure.csi", "configure"))),
       h("div", { class: "card" }, h("h2", {}, "COSI (S3 buckets)  ", st.cosi_configured ? chip("ok", "configured") : chip("off", "not configured")),
         (btn("Verify for COSI", "vast.verify.cosi", null, true)), h("p"), (btn("Configure COSI", "vast.configure.cosi", "configure")))),
-    h("div", { class: "notice info", text: "Use a token of a Tenant Admin. Verify fails for COSI if the token can see other tenants, or if the COSI path is inside an S3 view." }));
+    h("div", { class: "notice info", text: "Use a token of a Tenant Admin. Verify fails for COSI if the token can see other tenants, or if the COSI path is inside an S3 view." }),
+    h("div", { class: "notice info", text: workersOf(st).length && workersOf(st).every((n) => n.vastnfs)
+      ? "The VAST NFS client runs on both workers: Configure CSI adds the multipath mount options (nconnect=8, remoteports over all VIPs of the pool). Run it again if CSI was configured before step 6.1."
+      : "Configure CSI uses plain NFS mount options. For multipath, install the VAST NFS client in step 6.1 first (optional), then configure CSI." }));
 }
 
 // ---------- 8 pod manager
-const KM_VIEWS = [["Workloads", [["pods", "Pods"]]], ["Storage", [["pvcs", "Volume claims"], ["pvs", "Persistent volumes"], ["buckets", "Buckets"], ["classes", "Storage classes"]]], ["Cluster", [["nodes", "Nodes"]]]];
+const KM_VIEWS = [["Workloads", [["pods", "Pods"], ["images", "Images"]]], ["Storage", [["pvcs", "Volume claims"], ["pvs", "Persistent volumes"], ["buckets", "Buckets"], ["classes", "Storage classes"]]], ["Cluster", [["nodes", "Nodes"]]]];
 function vPods() {
   const lock = lockBox("pods");
   if (lock) return page("8. Demo pod", "", "", lock);
@@ -626,7 +710,8 @@ async function kmLoad(first) {
 }
 function kmDraw() {
   const E = S.kmEls, st = S.storage || { pvcs: [], pvs: [], buckets: [], bucket_claims: [], storage_classes: [] };
-  const counts = { pods: S.pods.length, pvcs: st.pvcs.length, pvs: st.pvs.length, buckets: st.bucket_claims.length, classes: st.storage_classes.length + (st.bucket_classes || []).length, nodes: (S.state.nodes || []).length };
+  const imgs = imageRows(S.pods);
+  const counts = { pods: S.pods.length, images: imgs.length, pvcs: st.pvcs.length, pvs: st.pvs.length, buckets: st.bucket_claims.length, classes: st.storage_classes.length + (st.bucket_classes || []).length, nodes: (S.state.nodes || []).length };
   E.nav.replaceChildren(...KM_VIEWS.flatMap(([g, items]) => [h("div", { class: "h", text: g }),
     ...items.map(([id, t]) => h("a", { class: S.km.view === id ? "active" : "", onclick: () => { S.km.view = id; kmDraw(); } }, t, h("span", { class: "count", text: counts[id] })))]));
   const label = KM_VIEWS.flatMap(([g, i]) => i.map(([id, t]) => [id, g + " › " + t])).find(([id]) => id === S.km.view)[1];
@@ -649,6 +734,7 @@ function kmDraw() {
   let t;
   switch (S.km.view) {
     case "pods": t = podsTable(f(S.pods)); break;
+    case "images": t = imagesTable(imgs.filter((r) => !q || r.image.toLowerCase().includes(q) || r.pods.some((p) => p.toLowerCase().includes(q)))); break;
     case "pvcs": t = simpleTable(["Name", "Namespace", "Status", "Volume", "Class", "Size", "Age"], f(nsF(st.pvcs)).map((x) => [nameCell(x.name, statusKind(x.status), vastPvcs.includes(x) ? "csi" : ""), x.namespace, chip(statusKind(x.status), x.status), h("span", { class: "mono small", text: x.volume }), x.class, x.size, x.age])); break;
     case "pvs": t = simpleTable(["Name", "Status", "Claim", "Size", "Driver", "VAST path"], f(st.pvs).map((x) => [nameCell(x.name, statusKind(x.status), x.driver === "csi.vastdata.com" ? "csi" : ""), chip(statusKind(x.status), x.status), x.claim, x.size, x.driver, h("span", { class: "mono small", text: x.attrs.root_export ? x.attrs.root_export + "/" + x.name : "" })])); break;
     case "buckets": t = h("div", {}, simpleTable(["Bucket claim", "Namespace", "Class", "Ready", "Bucket on VAST", "Age"], f(nsF(st.bucket_claims)).map((x) => [nameCell(x.name, x.ready ? "ok" : "run", "cosi"), x.namespace, x.class, x.ready ? chip("ok", "ready") : chip("run", "pending"), h("span", { class: "mono small", text: x.bucket }), x.age])),
@@ -659,6 +745,44 @@ function kmDraw() {
     case "nodes": t = simpleTable(["Node", "Status", "Roles", "IP", "Version", "Age"], f(nodes).map((n) => [nameCell(n.name, statusKind(n.status)), chip(statusKind(n.status), n.status), n.roles, h("span", { class: "mono", text: n.ip }), n.version, n.age])); break;
   }
   E.table.replaceChildren(t);
+}
+// One row per image in use: where it comes from, its tag, the digest that was pulled, and who runs it.
+function splitImage(ref) {
+  let name = ref, digest = "", tag = "";
+  if (name.includes("@")) [name, digest] = name.split("@");
+  const slash = name.lastIndexOf("/"), colon = name.lastIndexOf(":");
+  if (colon > slash) { tag = name.slice(colon + 1); name = name.slice(0, colon); }
+  const first = name.split("/")[0];
+  const explicit = name.includes("/") && (first.includes(".") || first.includes(":") || first === "localhost");
+  const registry = explicit ? first : "docker.io";
+  if (explicit) name = name.slice(first.length + 1);
+  return { name, tag: tag || (digest ? "" : "latest"), digest, registry };
+}
+function imageRows(pods) {
+  const by = new Map();
+  for (const p of pods) for (const c of p.images || []) {
+    const r = by.get(c.image) || { image: c.image, ...splitImage(c.image), pods: [], namespaces: new Set(), nodes: new Set(), containers: new Set(), digests: new Set(), init: true, vast: false };
+    const pn = `${p.namespace}/${p.name}`; if (!r.pods.includes(pn)) r.pods.push(pn); r.namespaces.add(p.namespace); if (p.node) r.nodes.add(p.node);
+    r.containers.add(c.container); if (c.digest) r.digests.add(c.digest); r.init = r.init && c.init;
+    r.vast = r.vast || p.csi.length > 0 || p.cosi.length > 0;
+    by.set(c.image, r);
+  }
+  return [...by.values()].sort((a, b) => (b.vast - a.vast) || a.image.localeCompare(b.image));
+}
+function imagesTable(rows) {
+  if (!rows.length) return h("div", { class: "empty", text: "No images" });
+  const short = (d) => d ? d.replace(/^sha256:/, "").slice(0, 12) : "";
+  const t = simpleTable(["Image", "Tag", "Registry", "Pulled digest", "Pods", "Runs in"], rows.map((r) => [
+    h("span", { class: "name-cell" }, dot("ok"), h("span", { class: "mono small", text: r.name }),
+      r.init ? h("span", { class: "chip off", text: "init" }) : null, r.vast ? h("span", { class: "badge csi", text: "demo" }) : null),
+    h("span", { class: "mono small tagc", text: r.tag || "–" }),
+    h("span", { class: "small", text: r.registry }),
+    h("span", { class: "mono small", text: [...r.digests].map(short).join(", ") || "–", title: [...r.digests].join("\n") || "Not pulled yet" }),
+    h("span", { class: "podc", title: r.pods.join("\n") }, h("b", { text: String(r.pods.length) }), h("span", { class: "muted small", text: "  " + r.pods.map((x) => x.split("/")[1]).join(", ") })),
+    h("span", {}, h("span", { class: "small", text: [...r.namespaces].join(", ") }), h("br"),
+      h("span", { class: "muted small", text: [...r.nodes].join(", ") }))]));
+  t.classList.add("imgs");
+  return t;
 }
 function stat(v, l) { return h("div", { class: "stat" }, h("div", { class: "v", text: v }), h("div", { class: "l", text: l })); }
 function nameCell(name, kind, badge) {
@@ -790,6 +914,14 @@ function drawShell(body) {
   };
   inp.addEventListener("keydown", (e) => { if (e.key === "Enter") exec(); });
   const presets = ["ls -la /data", "df -h /data", "grep ' /data ' /proc/mounts", "ls -la /cosi", "hostname"];
+  // The VAST NFS client's version is a parameter of the sunrpc module, which /sys shows inside any container.
+  const VERSION_CMD = `v=$(cat /sys/module/sunrpc/parameters/nfs_bundle_version 2>/dev/null); if [ -n "$v" ]; then echo "VAST NFS client $v, loaded by KMM on this node (kernel $(uname -r))"; else echo "in-tree Linux NFS client: the VAST NFS client is not loaded on this node (kernel $(uname -r))"; fi`;
+  // Multipath and nconnect of one NFS mount: its options in /proc/mounts, and its connections in mountstats.
+  const multipathCmd = (dir) => `m=$(grep " ${dir} " /proc/mounts); [ -n "$m" ] || { echo "${dir} is not mounted"; exit 1; }; ` +
+    `echo "mount:       $(echo "$m" | cut -d' ' -f1)"; ` +
+    `for k in vers proto nconnect remoteports addr; do echo "$m" | cut -d' ' -f4 | tr ',' '\\n' | grep "^$k=" | sed 's/=/: /' | awk -F': ' '{printf "%-12s %s\\n", $1":", $2}'; done; ` +
+    `echo "connections: $(awk -v d=" mounted on ${dir} with fstype nfs" '/^device /{f=index($0,d)>0} f && $1=="xprt:"' /proc/self/mountstats | wc -l)"; ` +
+    `if echo "$m" | grep -q remoteports=; then echo "multipath:   on (VAST NFS client)"; else echo "multipath:   off"; fi`;
   // One button per VAST CSI volume claim of the pod: lists the files on it, in a container that mounts it.
   const uploads = h("div", { class: "presets" });
   const pod = S.pods.find((x) => x.namespace === s.namespace && x.name === s.name);
@@ -807,10 +939,17 @@ function drawShell(body) {
             const dir = pick.m.path.replace(/'/g, "");
             inp.value = `cd '${dir}' && ls -la && echo && echo "$(find . -maxdepth 1 -type f | wc -l) files, $(du -sh . | cut -f1) used, on $(grep " ${dir} " /proc/mounts | cut -d' ' -f1)"`;
             exec();
-          } }));
+          } }),
+          h("button", { class: "btn small", title: `Shows nconnect, remoteports and the NFS connections of the VAST volume ${s.namespace}/${claim}`,
+            text: `🔀 Multipath + nconnect (${s.namespace}/${claim})`, onclick: () => {
+              const pick = where.find((x) => x.c === sel.value) || where[0];
+              sel.value = pick.c; inp.value = multipathCmd(pick.m.path.replace(/['"$\\` ]/g, "")); exec();
+            } }));
       }
     }).catch(() => {});
   }
+  uploads.append(h("button", { class: "btn small", title: "The VAST NFS client version on this pod's node, or the in-tree client",
+    text: "🧩 VAST NFS driver version", onclick: () => { inp.value = VERSION_CMD; exec(); } }));
   body.replaceChildren(h("div", { class: "row" }, "Container ", sel), uploads,
     h("div", { class: "presets" }, ...presets.map((c) => h("button", { class: "btn ghost small", text: c, onclick: () => { inp.value = c; exec(); } }))),
     h("div", { class: "shell-in" }, inp, h("button", { class: "btn", text: "Run", onclick: exec })), out,
@@ -852,7 +991,69 @@ function vViews() {
   if (S.views) drawViews(out);
   return page("9. Views on VAST", "Looks up, read-only, the VAST views that the drivers created for the Kubernetes claims.",
     "each Kubernetes volume is a VAST view with a quota, and each bucket is an S3 view, in the tenant and under the chosen path.", lock,
+    lock ? null : nfsCheckCard(),
     h("div", { class: "row" }, scope, btn), h("p"), out);
+}
+// ---------- multipath check: how the demo pod's volume is really mounted, read inside the pod
+function nfsCheckCard() {
+  const body = h("div", {}, h("div", { class: "lookup" }, h("span", { class: "spinner dark" }), h("span", { text: "Reading the demo pod's NFS mount…" })));
+  const again = h("button", { class: "btn ghost small", text: "⟳ Check again", onclick: () => load() });
+  const card = h("div", { class: "card" }, h("div", { class: "row card-head" }, h("h2", { text: "Multipath check" }),
+    h("span", { class: "muted small", text: "the demo pod's /data, read inside the pod" }), h("span", { class: "grow" }), again), body);
+  const load = async () => {
+    again.disabled = true;
+    try { drawNfsCheck(body, await api("GET", `/api/demo/${S.profile}/nfs`)); }
+    catch (e) { body.replaceChildren(h("div", { class: "notice bad", text: e.message })); }
+    finally { again.disabled = false; }
+  };
+  load();
+  return card;
+}
+function nfsPathDiagram(r) {
+  const multi = r.mode === "multipath";
+  const all = multi && r.vips.length ? r.vips : [r.server || "VIP"];
+  const shown = all.slice(0, 8), more = all.length - shown.length;
+  const W = 460, rowH = 32, top = 30, H = Math.max(110, top + shown.length * rowH + (more ? 20 : 0) + 8);
+  const g = svg("svg", { viewBox: `0 0 ${W} ${H}`, class: "nfsdiag", role: "img",
+    "aria-label": multi ? `NFS from ${r.pod.node} to ${all.length} VIPs` : `NFS from ${r.pod.node} to ${all[0]}` });
+  g.append(svg("text", { x: 10, y: 16, class: "ttl" }, multi ? `VIPs in remoteports (${all.length})` : "VIP"),
+    svg("text", { x: W - 10, y: 16, class: "ttl", "text-anchor": "end" }, "Demo pod's node"));
+  const ny = top + (shown.length * rowH) / 2 - 22;
+  shown.forEach((ip, i) => {
+    const y = top + i * rowH;
+    g.append(svg("line", { x1: 150, y1: y + 12, x2: W - 150, y2: ny + 22, class: "ln" + (multi ? " mp live" : "") }),
+      svg("rect", { x: 10, y, width: 140, height: 24, rx: 4, class: "vip" }),
+      svg("text", { x: 80, y: y + 16, class: "lbl", "text-anchor": "middle" }, ip));
+  });
+  if (more) g.append(svg("text", { x: 80, y: top + shown.length * rowH + 10, class: "lbl", "text-anchor": "middle" }, `+ ${more} more`));
+  g.append(svg("rect", { x: W - 150, y: ny, width: 140, height: 44, rx: 4, class: "box" }),
+    svg("text", { x: W - 80, y: ny + 19, class: "lbl", "text-anchor": "middle" }, r.pod.node || "node"),
+    svg("text", { x: W - 80, y: ny + 35, class: "lbl", "text-anchor": "middle" }, r.vastnfs ? `VAST NFS ${r.vastnfs}` : "in-tree NFS"));
+  return g;
+}
+function drawNfsCheck(body, r) {
+  if (!r.pod) return body.replaceChildren(h("div", { class: "muted", text: "No demo pod. Create it in step 8, then check again." }));
+  if (r.pod.status !== "Running") return body.replaceChildren(h("div", { class: "notice warn", text: `The demo pod is ${r.pod.status}: its mount cannot be read now.` }));
+  if (r.error && !r.mounted) return body.replaceChildren(h("div", { class: "notice bad", text: r.error }));
+  if (!r.mounted) return body.replaceChildren(h("div", { class: "notice warn", text: "/data is not an NFS mount in the demo pod." }));
+  const node = r.pod.node;
+  const status = r.mode === "multipath"
+    ? h("div", { class: "notice ok" }, h("b", { text: "VAST multipath is active for this pod. " }),
+      `KMM loaded the VAST NFS client ${r.vastnfs || ""} on ${node}, and /data is mounted with nconnect=${r.nconnect} over ${r.vips.length || "the"} VIPs of the pool (remoteports). The kernel lists ${r.transports.length} NFS connection${r.transports.length === 1 ? "" : "s"} for this mount.`)
+    : r.vastnfs
+      ? h("div", { class: "notice warn" }, h("b", { text: "VAST NFS is loaded, but this volume is not multipath. " }),
+        `KMM works on ${node} (VAST NFS ${r.vastnfs}), but /data was mounted without the multipath options. Configure CSI again (step 7), then create the demo pod again (11.2, then 8).`)
+      : h("div", { class: "notice info" }, h("b", { text: "In-tree NFS client: " }),
+        `/data uses ${r.transports.length || 1} connection${r.transports.length > 1 ? "s" : ""} to ${r.server}. For multipath, install the VAST NFS client in step 6.1, configure CSI again, and recreate the demo pod.`);
+  const chipEl = r.mode === "multipath" ? chip("ok", "multipath active") : r.mode === "nconnect" ? chip("info", `nconnect=${r.nconnect}, one VIP`) : chip("off", "single connection");
+  const rows = [["Pod", `${r.pod.namespace}/${r.pod.name}`], ["Node", node], ["NFS client", r.vastnfs ? `VAST NFS ${r.vastnfs} (loaded by KMM)` : "in-tree Linux NFS client"],
+    ["Mounted from", r.device], ["NFS version", r.vers || "–"], ["nconnect", String(r.nconnect)],
+    ["remoteports", r.remoteports ? `${r.remoteports}  (${r.vips.length} VIPs)` : "–"],
+    ["Connections", `${r.transports.length} ${(r.proto || "tcp").toUpperCase()} connections for this mount`]];
+  body.replaceChildren(h("div", { class: "row" }, chipEl), status,
+    h("div", { class: "grid2" }, h("div", {}, nfsPathDiagram(r)),
+      h("dl", { class: "kv" }, ...rows.flatMap(([k, v]) => [h("dt", { text: k }), h("dd", { class: "mono small", text: v })]))),
+    h("details", {}, h("summary", { class: "small muted", text: "All mount options" }), h("pre", { class: "mono small wrap", text: r.options.join(",") })));
 }
 function drawViews(out) {
   const v = S.views;
@@ -1047,10 +1248,19 @@ function vCleanup() {
     lock2 && driversIn ? h("div", { class: "lockbox", text: "🔒 " + lock2 }) : null,
     actionRow("Remove the drivers", "vast.revert", { word: "revert", danger: true, disabled: lock2, lines: ["Removes the VAST CSI and COSI drivers and Helm from the cluster."] }));
 
-  // 11.4 RKE2
+  // 11.4 VAST NFS client (KMM)
+  const kmmIn = !!st.kmm_installed || workersOf(st).some((n) => n.vastnfs);
+  const lockK = !kmmIn ? "The VAST NFS client is not installed" : st.demo_exists ? "The demo pod still mounts its volume: do 11.2 first" : "";
+  const sK = h("div", { class: "substep" + (lockK ? " locked" : "") }, h("h3", {}, "11.4  Remove the VAST NFS client (KMM)", kmmIn ? chip("warn", "installed") : chip("ok", "not installed")),
+    h("p", { class: "muted", text: "Unloads the VAST NFS client from the workers, then removes the registry, the KMM operator and cert-manager that 6.1 added. The workers use the in-tree NFS client again at the next mount." }),
+    lockK && kmmIn ? h("div", { class: "lockbox", text: "🔒 " + lockK }) : null,
+    actionRow("Remove the VAST NFS client", "kmm.revert", { word: "revert", danger: true, disabled: lockK,
+      lines: [`Unloads the VAST NFS client from ${S.prof.worker_1} and ${S.prof.worker_2} and removes KMM, cert-manager and the registry.`] }));
+
+  // 11.5 RKE2
   const restore = h("input", { type: "checkbox", checked: S.restoreDocker !== false, onchange: (e) => { S.restoreDocker = e.target.checked; } });
-  const lock3 = driversIn ? "Remove the drivers (11.3) first" : !st.kubeconfig ? "No cluster in this profile" : "";
-  const s3 = h("div", { class: "substep" + (lock3 ? " locked" : "") }, h("h3", {}, "11.4  Uninstall the RKE2 cluster", st.kubeconfig ? chip("warn", "installed") : chip("ok", "removed")),
+  const lock3 = driversIn ? "Remove the drivers (11.3) first" : kmmIn ? "Remove the VAST NFS client (11.4) first" : !st.kubeconfig ? "No cluster in this profile" : "";
+  const s3 = h("div", { class: "substep" + (lock3 ? " locked" : "") }, h("h3", {}, "11.5  Uninstall the RKE2 cluster", st.kubeconfig ? chip("warn", "installed") : chip("ok", "removed")),
     h("p", { class: "muted", text: "Removes RKE2 from the three VMs, back to the baseline saved by install." }),
     h("label", { class: "check" }, restore, "Restore Docker and the containers that install stopped (--restore-docker)"),
     lock3 && st.kubeconfig ? h("div", { class: "lockbox", text: "🔒 " + lock3 }) : null,
@@ -1059,9 +1269,9 @@ function vCleanup() {
     h("p"), actionRow("Reboot the VMs", "rke2.reboot", { word: "reboot", ghost: true, disabled: st.kubeconfig ? "Uninstall RKE2 first" : "",
       lines: ["Reboots the three VMs to clear kernel modules and network state left in memory."] }));
 
-  const all = h("button", { class: "btn danger ghost", text: "Clean up all four in order", "data-run": "cleanup.all", "data-lock": st.api ? "" : "The cluster does not answer",
+  const all = h("button", { class: "btn danger ghost", text: "Clean up all five in order", "data-run": "cleanup.all", "data-lock": st.api ? "" : "The cluster does not answer",
     disabled: busy || !st.api, onclick: () => {
-      confirmTyped("Clean up everything", ["Runs 11.1 to 11.4 in order and stops at the first failure.", `Deletes the uploaded files and the demo data on VAST, removes the drivers and uninstalls RKE2 from ${S.prof.control_plane}, ${S.prof.worker_1} and ${S.prof.worker_2}.`], "everything", async () => {
+      confirmTyped("Clean up everything", ["Runs 11.1 to 11.5 in order and stops at the first failure.", `Deletes the uploaded files and the demo data on VAST, removes the drivers and the VAST NFS client, and uninstalls RKE2 from ${S.prof.control_plane}, ${S.prof.worker_1} and ${S.prof.worker_2}.`], "everything", async () => {
         const extra = extraNs();
         const runP = (fn) => new Promise((resolve) => fn(resolve));
         let f = null;
@@ -1077,19 +1287,189 @@ function vCleanup() {
           s = await runP((r) => run("vast.revert", { confirm: "revert" }, r));
           if (s !== "ok") return toast("Stopped: 11.3 " + s, true);
         }
+        if (S.state.kmm_installed || workersOf(S.state).some((n) => n.vastnfs)) {
+          s = await runP((r) => run("kmm.revert", { confirm: "revert" }, r));
+          if (s !== "ok") return toast("Stopped: 11.4 " + s, true);
+        }
         s = await runP((r) => run("rke2.revert", { confirm: "revert", restore_docker: restore.checked }, r));
-        toast(s === "ok" ? "Clean-up complete. Reboot the VMs to finish." : "Stopped: 11.4 " + s, s !== "ok");
+        toast(s === "ok" ? "Clean-up complete. Reboot the VMs to finish." : "Stopped: 11.5 " + s, s !== "ok");
       });
     } });
-  return page("11. Clean up", "Four steps, in this order. Each is locked until the one before it is done, based on what is really on the cluster.",
+  return page("11. Clean up", "Five steps, in this order. Each is locked until the one before it is done, based on what is really on the cluster.",
     "the whole demo can be removed and replayed, leaving nothing behind on the VMs or on VAST.",
-    s0, s1, s2, s3, h("div", { class: "row" }, all),
+    s0, s1, s2, sK, s3, h("div", { class: "row" }, all),
     h("div", { class: "notice info", text: "Not done here, on VAST: leftover bucket-... users of failed buckets (Local Users), tokens that were exposed, and the Tenant Admin, role, VIP pool and policies, which a replay reuses." }));
 }
 
+// ---------- Architecture: the app's parts, presented one step at a time
+// Each part of the diagram has an id. A presentation step lists the ids it highlights; the rest is dimmed.
+const ARCH_STEPS = [
+  { t: "The whole picture", ids: [], go: null,
+    p: ["One web page on your computer builds and demonstrates the whole setup.",
+      "Left: k8s-manager on your computer. Middle: the RKE2 cluster on three VMs. Right: the VAST cluster.",
+      "Use ▶ Next, the arrow keys or a presenter clicker to walk through it."] },
+  { t: "The browser", ids: ["browser", "e-ui"], go: "targets",
+    p: ["The page is plain HTML, CSS and JavaScript: no build step, no framework.",
+      "It calls the local server's REST API with a per-start session token, and polls the cluster state every few seconds.",
+      "Steps 1 to 11 unlock as the real cluster state allows, so the demo always follows what is really there."] },
+  { t: "The local server", ids: ["server", "guard", "profiles_py", "secrets"], go: null,
+    p: ["FastAPI on 127.0.0.1:58080: only this computer can reach it.",
+      "Every request is checked: Host header, session token, and a strict Content-Security-Policy.",
+      "The SSH password and VMS token live in memory only. They are never written to disk and are masked in all output."] },
+  { t: "Jobs, logs and the profile", ids: ["jobs", "disk", "e-run", "e-disk"], go: "log",
+    p: ["The job runner starts one script at a time and streams its output to the console.",
+      "Every run, task and shell command is saved in profiles/NAME/logs: the Log tab shows them, also after a restart.",
+      "The profile folder holds the settings, the kubeconfig, the generated driver YAML and the logs."] },
+  { t: "Build the cluster (steps 2 to 5)", ids: ["scripts", "e-ssh", "e-ssh2", "cp", "workers"], go: "install",
+    p: ["rke2.sh logs in to the three VMs over SSH and sudo, checks them, and saves a baseline of each.",
+      "It installs RKE2: one control plane and two workers, with SELinux and the firewall handled.",
+      "The baseline lets step 11 put each VM back exactly as it was."] },
+  { t: "VAST CSI and COSI drivers (steps 6 and 7)", ids: ["scripts", "e-ssh", "e-ssh2", "drivers", "e-drv", "vms", "views"], go: "vast",
+    p: ["vast.sh installs Helm and the VAST CSI (NFS volumes) and COSI (S3 buckets) drivers, version 2.7.4.",
+      "Configure stores a Tenant Admin token in the cluster and creates the storage and bucket classes.",
+      "From then on the drivers ask VMS for a view with a quota per volume claim, and an S3 bucket view per bucket claim."] },
+  { t: "VAST NFS multipath client with KMM (step 6.1)", ids: ["scripts", "e-ssh", "e-ssh2", "cp", "workers", "e-pull"], go: "kmm",
+    p: ["kmm.sh installs cert-manager, Kernel Module Management and a small registry on the control plane.",
+      "KMM builds the VAST NFS client for the workers' exact kernel inside the cluster, pushes it to the registry, and loads it on each worker.",
+      "Based on VAST's KMM package for OpenShift, adapted for RKE2."] },
+  { t: "The Kubernetes manager (step 8)", ids: ["kube", "demo", "e-k8s", "cp", "workers", "demopod"], go: "pods",
+    p: ["kube.py talks to the Kubernetes API with the profile's kubeconfig: pods, images, volumes, buckets, nodes.",
+      "demo.py creates the demo pod: a VAST volume at /data (CSI) and S3 bucket keys at /cosi (COSI).",
+      "Logs, a shell, restart and delete, all from the page. Only the demo pod can be restarted or deleted."] },
+  { t: "The data path", ids: ["demopod", "workers", "vips", "e-nfs", "views"], go: "files",
+    p: ["The demo pod's files go over NFS straight from the worker to the VAST VIPs; its objects go over S3.",
+      "With the VAST NFS client, one mount uses nconnect=8 connections spread over every VIP of the pool (remoteports).",
+      "Files and objects stay on VAST when the pod restarts: step 10 proves it."] },
+  { t: "Views on VAST (step 9)", ids: ["vastapi", "e-vms", "vms", "views", "demo"], go: "views",
+    p: ["vastapi.py asks VMS, read-only, which view and quota belong to each Kubernetes claim.",
+      "It checks that the token is a Tenant Admin of one tenant only.",
+      "The multipath check reads the demo pod's mount inside the pod: KMM version, nconnect, remoteports, connections."] },
+  { t: "Records and replay", ids: ["disk", "export", "jobs", "e-disk"], go: "log",
+    p: ["Save YAMLs + script keeps a copy of every YAML file and the start-to-end script in the logs folder.",
+      "export.py writes a bash script with the profile's settings that runs the same steps without the app.",
+      "Shareable YAML lets clients set up CSI and COSI themselves."] },
+  { t: "Clean up (step 11)", ids: ["scripts", "e-ssh", "e-ssh2", "cp", "workers", "drivers", "views", "demopod"], go: "cleanup",
+    p: ["In order: uploaded files, then the demo claims (their views and data on VAST), then the drivers, then the VAST NFS client, then RKE2.",
+      "Each step refuses to run while something would be left behind on VAST.",
+      "Then a reboot: the VMs are back to their baseline, ready to replay the demo."] },
+];
+function archDiagram() {
+  const W = 1200, H = 590;
+  const g = svg("svg", { viewBox: `0 0 ${W} ${H}`, class: "arch-svg", role: "img", "aria-label": "Architecture of k8s-manager" });
+  g.append(svg("defs", {}, svg("marker", { id: "arch-arrow", viewBox: "0 0 10 10", refX: "9", refY: "5", markerWidth: "7", markerHeight: "7", orient: "auto-start-reverse" },
+    svg("path", { d: "M0,0 L10,5 L0,10 z", class: "arrowhead" }))));
+  const frame = (x, y, w, h, t) => g.append(svg("rect", { x, y, width: w, height: h, rx: 12, class: "frame" }), svg("text", { x: x + 14, y: y + 22, class: "frame-t" }, t));
+  frame(10, 30, 510, 552, "Your computer"); frame(545, 30, 370, 552, "RKE2 cluster: 3 VMs"); frame(935, 30, 255, 552, "VAST cluster");
+  const box = (id, x, y, w, h, title, lines, cls = "") => {
+    const b = svg("g", { class: "part " + cls, "data-id": id }, svg("rect", { x, y, width: w, height: h, rx: 8 }),
+      svg("text", { x: x + 12, y: y + 22, class: "t" }, title));
+    lines.forEach((l, i) => b.append(svg("text", { x: x + 12, y: y + 42 + i * 17, class: "l" }, l)));
+    g.append(b); return b;
+  };
+  const sub = (id, x, y, w, file, what) => g.append(svg("g", { class: "part sub", "data-id": id }, svg("rect", { x, y, width: w, height: 30, rx: 6 }),
+    svg("text", { x: x + 10, y: y + 19, class: "f" }, file), svg("text", { x: x + 108, y: y + 19, class: "l" }, what)));
+  const edge = (id, d, label, lx, ly, cls = "") => {
+    const e = svg("g", { class: "part edge " + cls, "data-id": id }, ...[].concat(d).map((dd) => svg("path", { d: dd, class: "ln", "marker-end": "url(#arch-arrow)" })));
+    if (label) e.append(svg("text", { x: lx, y: ly, class: "el", "text-anchor": "middle" }, label));
+    g.append(e);
+  };
+  // edges first, so the boxes sit on top of them
+  edge("e-ui", "M220,140 H238", "", 0, 0);
+  edge("e-run", "M252,201 H236 V300 H222", "", 0, 0);
+  edge("e-disk", "M372,366 V398", "", 0, 0);
+  edge("e-ssh", "M220,330 H230 V383 H532 V381 H558", "SSH + sudo", 455, 377);
+  edge("e-ssh2", "M532,383 V130 H558", "", 0, 0);
+  edge("e-k8s", "M493,236 H548 V160 H558", "", 0, 0);
+  edge("e-vms", "M450,66 V16 H1062 V64", "VMS REST API: read-only lookups (step 9)", 760, 12);
+  edge("e-drv", "M810,251 H930 V256 H948", "views, quotas", 850, 243);
+  edge("e-pull", "M893,196 V304", "", 0, 0, "dash");
+  const pills = [0, 1, 2, 3, 4].map((i) => 392 + i * 34);
+  edge("e-nfs", pills.map((y) => `M900,${381 + (y - 460) / 8} L948,${y + 13}`), "", 0, 0, "fan");
+  // your computer
+  box("browser", 30, 66, 190, 150, "Browser", ["the k8s-manager page", "index.html · app.js", "app.css, no build step", "REST + JSON, token", "polls the state"]);
+  box("server", 240, 66, 265, 300, "k8s-manager server", ["FastAPI · 127.0.0.1:58080"], "big");
+  sub("guard", 252, 116, 241, "main.py", "API + guard");
+  sub("profiles_py", 252, 151, 241, "profiles.py", "profiles, secrets");
+  sub("jobs", 252, 186, 241, "jobs.py", "job runner + logs");
+  sub("kube", 252, 221, 241, "kube.py", "Kubernetes API");
+  sub("demo", 252, 256, 241, "demo.py", "demo pod, files, S3");
+  sub("vastapi", 252, 291, 241, "vastapi.py", "VMS, read-only");
+  sub("export", 252, 326, 241, "export.py", "start-to-end script");
+  box("scripts", 30, 240, 190, 150, "scripts/ (bash)", ["rke2.sh  RKE2", "vast.sh  CSI + COSI", "kmm.sh   VAST NFS", "over SSH + sudo", "started by jobs.py"]);
+  box("secrets", 30, 410, 190, 160, "Secrets", ["SSH password", "VMS API token", "in memory only", "masked in all output", "gone when the app stops"]);
+  box("disk", 240, 400, 265, 170, "profiles/NAME/", ["profile.json · profile.env", "state/  kubeconfig, known_hosts", "generated/  driver YAML", "logs/  every run + saved copies"]);
+  // cluster
+  box("cp", 560, 66, 340, 130, "control-plane", ["API server :6443 · etcd", "cert-manager · KMM operator", "registry :30500 (VAST NFS image)", "RKE2 baseline for revert"]);
+  box("drivers", 560, 216, 250, 70, "VAST CSI + COSI 2.7.4 (Helm)", ["controller · provisioner · node pods"]);
+  const w = svg("g", { class: "part", "data-id": "workers" });
+  for (const [i, x] of [[1, 560], [2, 735]]) {
+    w.append(svg("rect", { x, y: 306, width: 165, height: 150, rx: 8 }), svg("text", { x: x + 12, y: 328, class: "t" }, `worker-${i}`));
+    ["CSI node pod", "KMM worker pod", "VAST NFS client", "(kernel modules)"].forEach((l, j) => w.append(svg("text", { x: x + 12, y: 348 + j * 17, class: "l" }, l)));
+  }
+  g.append(w);
+  box("demopod", 560, 476, 340, 92, "Demo pod  k8sm-demo/vast-demo", ["shell: /data = VAST volume (CSI)", "s3: /cosi = bucket keys (COSI)", "on a worker"]);
+  // VAST
+  box("vms", 950, 66, 225, 120, "VMS", ["REST API :443", "tenant, Tenant Admin token", "views · quotas · buckets"]);
+  box("views", 950, 206, 225, 110, "Views", ["NFS view + quota per volume", "S3 bucket view per bucket", "under the CSI / COSI paths"]);
+  const v = box("vips", 950, 336, 225, 232, "VIP pool", ["NFS (multipath) + S3 data"]);
+  pills.forEach((y, i) => v.append(svg("rect", { x: 968, y, width: 190, height: 26, rx: 5, class: "pill" }), svg("text", { x: 1063, y: y + 17, class: "l", "text-anchor": "middle" }, `VIP ${i + 1}`)));
+  return g;
+}
+function vArch() {
+  S.arch = S.arch || { i: 0, play: false };
+  const diagram = archDiagram();
+  const title = h("h2", {}), list = h("ul", { class: "arch-points" }), counter = h("span", { class: "muted small" });
+  const goBtn = h("button", { class: "btn ghost small" });
+  const dots = h("div", { class: "arch-dots" }, ...ARCH_STEPS.map((st, i) => h("button", { class: "dot-btn", title: `${i + 1}. ${st.t}`, text: String(i + 1), onclick: () => show(i) })));
+  const prev = h("button", { class: "btn ghost", text: "◀ Prev", onclick: () => show(S.arch.i - 1) });
+  const next = h("button", { class: "btn", text: "Next ▶", onclick: () => show(S.arch.i + 1) });
+  const play = h("button", { class: "btn ghost", onclick: () => { S.arch.play = !S.arch.play; tick(); } });
+  const stage = h("div", { class: "card arch-stage" });
+  const full = h("button", { class: "btn ghost", text: "⛶ Full screen", onclick: () => document.fullscreenElement ? document.exitFullscreen() : stage.requestFullscreen().catch(() => toast("Full screen is not allowed here", true)) });
+  function show(i) {
+    S.arch.i = Math.max(0, Math.min(ARCH_STEPS.length - 1, i));
+    const st = ARCH_STEPS[S.arch.i];
+    diagram.classList.toggle("focus", st.ids.length > 0);
+    for (const el of diagram.querySelectorAll(".part")) el.classList.toggle("on", st.ids.includes(el.dataset.id));
+    title.textContent = `${S.arch.i + 1}. ${st.t}`;
+    list.replaceChildren(...st.p.map((t) => h("li", { text: t })));
+    counter.textContent = `${S.arch.i + 1} / ${ARCH_STEPS.length}`;
+    [...dots.children].forEach((d, j) => d.classList.toggle("cur", j === S.arch.i));
+    prev.disabled = S.arch.i === 0; next.disabled = S.arch.i === ARCH_STEPS.length - 1;
+    const target = st.go && STEPS.find((x) => x.id === st.go);
+    goBtn.classList.toggle("hidden", !target || !S.prof);
+    if (target) { goBtn.textContent = `Open ${target.n}. ${target.t} →`; goBtn.onclick = () => go(st.go); }
+  }
+  function tick() {
+    clearTimeout(S.archTimer);
+    play.textContent = S.arch.play ? "⏸ Pause" : "⏵ Auto-play";
+    if (S.arch.play) S.archTimer = setTimeout(() => {
+      if (S.step !== "arch") { S.arch.play = false; return; }
+      show(S.arch.i + 1 < ARCH_STEPS.length ? S.arch.i + 1 : 0); tick();
+    }, 9000);
+  }
+  S.archShow = show;
+  stage.append(diagram, h("div", { class: "arch-caption" }, h("div", { class: "row" }, title, h("span", { class: "grow" }), counter), list,
+    h("div", { class: "row arch-controls" }, prev, next, play, dots, h("span", { class: "grow" }), goBtn, full)));
+  show(S.arch.i); tick();
+  return page("Architecture", "How k8s-manager is built, and what it drives: the parts on your computer, the RKE2 cluster on three VMs, and the VAST cluster.",
+    "the whole demo in one picture, presented one part at a time.", stage,
+    h("p", { class: "muted small", text: "Keys: → or Space for next, ← for previous, Home for the first step, F for full screen. A presenter clicker works too." }));
+}
+// Keys for the architecture presentation, also in full screen.
+document.addEventListener("keydown", (e) => {
+  if (S.step !== "arch" || !S.archShow || ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
+  const i = S.arch.i;
+  if (["ArrowRight", "PageDown", " "].includes(e.key)) { S.archShow(i + 1); e.preventDefault(); }
+  else if (["ArrowLeft", "PageUp"].includes(e.key)) { S.archShow(i - 1); e.preventDefault(); }
+  else if (e.key === "Home") { S.archShow(0); e.preventDefault(); }
+  else if (e.key === "End") { S.archShow(ARCH_STEPS.length - 1); e.preventDefault(); }
+  else if (e.key === "f" || e.key === "F") { const st = document.querySelector(".arch-stage"); if (st) document.fullscreenElement ? document.exitFullscreen() : st.requestFullscreen().catch(() => {}); }
+});
+
 // ---------- Log tab (list 30%, content 70%)
 const YAMLS = "__yamls__";
-const ACTION_ICON = (a) => a === "saved" ? "💾" : a.startsWith("rke2.") ? "⎈" : a.startsWith("vast.") ? "▣" : a.startsWith("cleanup.") ? "🧹" : a.startsWith("pod.") ? ">_" : a.startsWith("demo.") ? "◉" : "•";
+const ACTION_ICON = (a) => a === "saved" ? "💾" : a.startsWith("rke2.") ? "⎈" : a.startsWith("vast.") ? "▣" : a.startsWith("kmm.") ? "⚙" : a.startsWith("cleanup.") ? "🧹" : a.startsWith("pod.") ? ">_" : a.startsWith("demo.") ? "◉" : "•";
 function vLog() {
   S.logv = S.logv || { items: [], sel: "", q: "", status: "", full: true };
   const L = S.logv;

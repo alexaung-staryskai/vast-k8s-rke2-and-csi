@@ -16,6 +16,7 @@ one set of scripts can be reverted with the other.
 | New command `login` | Checks SSH login and sudo on all nodes. Changes nothing |
 | New command `adopt` | Takes over a cluster that the original `rke2/rke2.sh` installed: checks that all nodes have the install baseline and the API answers, then saves the IPs and kubeconfig in this profile |
 | New command `reboot` | Reboots the three nodes after a revert. Needs `--yes` or typing `reboot` |
+| `revert` refuses while `/var/lib/vast-kmm` exists on a node (`--force` skips this) | The VAST NFS client must be removed with `kmm/kmm.sh revert` first |
 
 ## vast/vast.sh
 
@@ -24,5 +25,14 @@ one set of scripts can be reverted with the other.
 | Cluster state from `K8SM_STATE` (default: `../rke2/state`, as before) | Same profile folder as rke2.sh |
 | Settings file from `K8SM_PROFILE_ENV` | Same as rke2.sh |
 | Generated files go to `K8SM_GENERATED` (default: `generated/`, as before) | One folder per profile |
+| New option `--nfs-multipath auto\|on\|off` for `configure csi`, and `mountOptions: __NFS_MOUNT_OPTIONS__` in `templates/csi/values.yaml` | With the VAST NFS client on both workers (`auto`, the default, checks), the storage class gets VAST's multipath options: `nconnect=8`, `noatime`, `nodiratime`, `rsize`/`wsize=1048576`, `tcp`, `vers=3` and `remoteports=` with every VIP of the pool. Otherwise `[]`, as before. A class's mount options can be changed, so configure can be run again |
 
-`node.sh`, `config.env`, `netcheck.sh`, `vast.env`, `cosi-v0.2.2.yaml` and `templates/` are unchanged copies.
+## kmm/ (new, only here)
+
+`kmm.sh` installs VAST's multipath NFS client on the workers with Kernel Module Management: cert-manager
+v1.21.3, KMM v2.7.0 (`kmm-v2.7.0.yaml`, images pinned), a registry on the control plane, and the Module.
+`vastnfs/` holds the Module, the Dockerfile and the registry, derived from VAST's KMM package for OpenShift;
+`vastnfs/README.md` lists every change for RKE2. On the nodes it writes only `/var/lib/vast-kmm` and
+`/etc/rancher/rke2/registries.yaml` (workers, marked as its own), and `revert` removes both.
+
+`node.sh`, `config.env`, `netcheck.sh`, `vast.env`, `cosi-v0.2.2.yaml` and `templates/` (except `csi/values.yaml`) are unchanged copies.

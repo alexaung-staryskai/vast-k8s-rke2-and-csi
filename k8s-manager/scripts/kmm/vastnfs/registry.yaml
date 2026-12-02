@@ -1,0 +1,72 @@
+# Image registry for the VAST NFS driver image. Replaces OpenShift's internal registry (see README.md).
+# Runs on the control plane and keeps its data in /var/lib/vast-kmm/registry there.
+# Reached at http://CONTROL_PLANE_IP:__PORT__ by KMM's build pods (push) and by the workers' containerd (pull).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vastnfs-registry
+  namespace: vast-kmm
+  labels:
+    vast-demo/installed: "true"
+    app: vastnfs-registry
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: vastnfs-registry
+  template:
+    metadata:
+      labels:
+        app: vastnfs-registry
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: control-plane
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: registry
+          image: __REGISTRY_IMAGE__
+          ports:
+            - containerPort: 5000
+          env:
+            - name: REGISTRY_STORAGE_DELETE_ENABLED
+              value: "true"
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/registry
+          readinessProbe:
+            httpGet:
+              path: /v2/
+              port: 5000
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: data
+          hostPath:
+            path: /var/lib/vast-kmm/registry
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vastnfs-registry
+  namespace: vast-kmm
+  labels:
+    vast-demo/installed: "true"
+spec:
+  type: NodePort
+  selector:
+    app: vastnfs-registry
+  ports:
+    - port: 5000
+      targetPort: 5000
+      nodePort: __PORT__
