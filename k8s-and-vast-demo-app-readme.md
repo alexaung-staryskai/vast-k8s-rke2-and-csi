@@ -247,7 +247,22 @@ Fill in the VAST settings and click **Save settings**:
 | CA file | Only if VMS has no publicly trusted certificate |
 | S3 scheme | `https` |
 
-Enter the **VMS token** with **Enter token**. Then for CSI and for COSI:
+Enter the **VMS token** with **Enter token**, or create one with **🔑 Get API token**:
+
+1. Enter the Tenant Admin's user name and password. The tenant and VMS come from the settings above, which
+   are saved first.
+2. Keep or change the token name, for example `k8s-manager-demo-20261202`.
+3. **Create token** logs in to VMS as that Tenant Admin and creates an API token for it (`POST /api/apitokens`,
+   the same as `vastpy-cli post apitokens`). **This creates a token on VAST.**
+4. The token is shown once, with **⧉ Copy**. With **Use it as this profile's VMS token** ticked (the default),
+   it also becomes the profile's VMS token, kept in memory only.
+
+The password is used for that one call: it is not saved, logged or sent anywhere else. The Log tab records
+that a token was created, with its name and owner, but not its value. If VMS refuses: 401 means a wrong user,
+password or tenant; 403 means the user's role needs Create on **Security**; 405 means this VMS does not allow
+it, so create the token in the VMS UI (Administrators > API Tokens) or with `vcli` as a Cluster Admin.
+
+Then for CSI and for COSI:
 
 1. **Verify**: read-only. Checks that the pool and policies are in the tenant, that the token is a Tenant
    Admin's, that the COSI path is not inside an S3 view, and that VMS and every VIP are reachable from every
@@ -378,7 +393,10 @@ The last item of the step list. Every execution in the profile is kept here, als
 A running execution updates live. The files are in `k8s-manager/profiles/NAME/logs/`.
 
 **Yamls**, pinned at the top of the list, shows the profile's current YAML files: the driver settings and
-example claims written by configure (step 7), and the objects the demo pod uses (step 8). Pick a file to see
+example claims written by configure (step 7), the objects the demo pod uses (step 8), and what step 6.1 applies
+for the VAST NFS client: the `vast-kmm` namespace, the registry, the workers' `registries.yaml`, the build
+Dockerfile, the Module (filled in with this profile's registry and VAST NFS version) and the KMM operator.
+cert-manager is not included: it is downloaded from its release page, as listed in `scripts/kmm/kmm.env`. Pick a file to see
 it, and copy or download it, or download all of them as one multi-document file. They contain no password
 or token.
 

@@ -332,3 +332,4 @@ pre.wrap { white-space: pre-wrap; word-break: break-all; margin: 6px 0; }
 .arch-dots { display: flex; gap: 4px; }
 .dot-btn { width: 26px; height: 26px; border-radius: 50%; border: 1px solid var(--line); background: #fff; color: var(--muted); font-size: .78em; cursor: pointer; }
 .dot-btn.cur { background: var(--brand); border-color: var(--brand); color: #fff; }
+.token-out { flex: 1; min-width: 0; font-size: .9em; }

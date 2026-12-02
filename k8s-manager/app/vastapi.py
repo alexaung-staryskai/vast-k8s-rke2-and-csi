@@ -1,4 +1,5 @@
-"""Read-only VAST VMS lookups with the Tenant Admin token. Nothing here changes VAST."""
+"""VAST VMS calls. All are read-only lookups with the Tenant Admin token, except create_token, which the user
+asks for explicitly in step 7 and which logs in as the Tenant Admin with a password."""
 import certifi
 from vastpy import VASTClient, RESTFailure
 
@@ -79,3 +80,31 @@ def leftovers(profile, token, paths, bucket_names):
     left = [_view(v) for v in views if any((v.get("path") or "").rstrip("/").endswith("/" + p) for p in paths)
             or v.get("bucket") in bucket_names]
     return left
+
+
+def create_token(profile, user, password, name):
+    """Creates an API token for a Tenant Admin, logged in as that Tenant Admin of the profile's tenant.
+    The token is returned once and is not stored here. The password is used for this call only."""
+    if not profile.get("vms") or not profile.get("tenant"):
+        raise VastError("Set the VMS host and the tenant in step 7, and save them, first")
+    try:
+        c = VASTClient(address=profile["vms"], user=user, password=password, tenant=profile["tenant"],
+                       cert_file=profile.get("ca_file") or certifi.where())
+        r = c.apitokens.post(owner=user, name=name)
+    except RESTFailure as e:
+        msg, code = str(e), getattr(e, "status", None)
+        if code == 401:
+            raise VastError(f"VMS refused the login (401): check the user name, the password and that {user} is a manager of tenant {profile['tenant']}")
+        if code == 403:
+            raise VastError("VMS refused (403): the user's role needs Create permission on Security to create API tokens")
+        if code == 405:
+            raise VastError("VMS refused (405): this VMS does not allow this way of creating tokens. Create it in the VMS UI (Administrators > API Tokens), or as a Cluster Admin with: apitoken create --owner USER")
+        raise VastError(f"VMS refused the request (HTTP {code}): {msg[-300:]}")
+    except Exception as e:  # noqa: BLE001 - network or TLS errors, shown to the user
+        raise VastError(f"cannot reach VMS: {e}")
+    token = (r or {}).get("token") or (r or {}).get("key") if isinstance(r, dict) else None
+    if not token:
+        keys = sorted((r or {}).keys()) if isinstance(r, dict) else type(r).__name__
+        raise VastError(f"VMS created the token but returned no token value (fields: {keys}). Create it in the VMS UI instead")
+    return {"token": token, "id": r.get("id"), "name": r.get("name") or name, "owner": r.get("owner") or user,
+            "expiry": r.get("expiry_date") or ""}

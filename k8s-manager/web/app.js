@@ -206,6 +206,55 @@ function needSecret(kind, then) {
   secretsModal(then, kind);
 }
 
+// Creates an API token for the Tenant Admin. The password goes to the server once and is not kept.
+function tokenModal() {
+  const p = S.prof;
+  const user = h("input", { type: "text", autocomplete: "off", spellcheck: "false", placeholder: "the Tenant Admin's user name" });
+  const pass = h("input", { type: "password", autocomplete: "new-password" });
+  const d = new Date(), pad = (n) => String(n).padStart(2, "0");
+  const tname = h("input", { type: "text", spellcheck: "false", value: `k8s-manager-${S.profile}-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`.slice(0, 64) });
+  const use = h("input", { type: "checkbox", checked: true });
+  const err = h("div", {});
+  const create = h("button", { class: "btn", text: "Create token", onclick: async () => {
+    err.replaceChildren();
+    create.disabled = true; create.replaceChildren(h("span", { class: "spinner" }), " Creating…");
+    try {
+      const r = await api("POST", `/api/vast/${S.profile}/token`, { user: user.value, password: pass.value, token_name: tname.value, use: use.checked });
+      pass.value = "";
+      if (r.used) S.secrets = await api("GET", `/api/secrets/${S.profile}`);
+      showToken(r);
+    } catch (e) {
+      err.replaceChildren(h("div", { class: "notice bad", text: e.message }));
+      create.disabled = false; create.textContent = "Create token";
+    }
+  } });
+  for (const i of [user, pass, tname]) i.addEventListener("keydown", (e) => { if (e.key === "Enter" && !create.disabled) create.click(); });
+  modal(h("div", {},
+    h("h3", { text: "Get an API token for the Tenant Admin" }),
+    h("p", { class: "muted small", text: `Logs in to VMS ${p.vms} as the Tenant Admin of tenant ${p.tenant}, and creates an API token for that user (POST /api/apitokens). This creates a token on VAST. The password is used for this one call, and is not saved or logged.` }),
+    h("div", { class: "field" }, h("label", { text: "Tenant" }), h("input", { type: "text", value: p.tenant, disabled: true })),
+    h("div", { class: "field" }, h("label", { text: "Tenant Admin user name" }), user),
+    h("div", { class: "field" }, h("label", { text: "Tenant Admin password" }), pass),
+    h("div", { class: "field" }, h("label", { text: "Token name" }), tname),
+    h("label", { class: "check" }, use, "Use it as this profile's VMS token (in memory only)"),
+    err,
+    h("div", { class: "btns" }, h("span", { class: "grow" }), h("button", { class: "btn ghost", text: "Cancel", onclick: () => { pass.value = ""; closeModal(); } }), create)));
+  user.focus();
+}
+function showToken(r) {
+  const val = h("input", { type: "text", readonly: true, value: r.token, class: "mono token-out", spellcheck: "false" });
+  const copy = h("button", { class: "btn small", text: "⧉ Copy", onclick: async () => {
+    try { await navigator.clipboard.writeText(r.token); copy.textContent = "✓ Copied"; } catch (e) { val.select(); toast("Press Cmd+C to copy", true); }
+  } });
+  modal(h("div", {},
+    h("h3", { text: "API token created" }),
+    h("div", { class: "notice ok", text: `Token ${r.name} for ${r.owner}${r.expiry ? ", expires " + r.expiry : ""}.` + (r.used ? " It is now this profile's VMS token." : "") }),
+    h("div", { class: "field" }, h("label", { text: "API token" }), h("div", { class: "row" }, val, copy)),
+    h("div", { class: "notice warn", text: "This is the only time VMS shows the token. Copy it now if you need it elsewhere, and keep it out of files and chats. To revoke it: VMS UI, Administrators > API Tokens." }),
+    h("div", { class: "btns" }, h("span", { class: "grow" }), h("button", { class: "btn", text: "Done", onclick: () => { val.value = ""; closeModal(); renderAll(); } }))));
+  val.select();
+}
+
 // ---------- modal
 function modal(content) { $("modal").replaceChildren(content); $("modal-bg").classList.remove("hidden"); }
 function closeModal() { $("modal-bg").classList.add("hidden"); $("modal").replaceChildren(); }
@@ -651,7 +700,9 @@ function vVast() {
       catch (e) { toast(e.message, true); }
     } }),
     h("span", {}, "VMS token: ", S.secrets.vms ? chip("ok", "entered") : chip("warn", "not entered"), " ",
-      h("button", { class: "btn ghost small", text: S.secrets.vms ? "Change" : "Enter token", onclick: () => secretsModal(null, "vms") }))));
+      h("button", { class: "btn ghost small", text: S.secrets.vms ? "Change" : "Enter token", onclick: () => secretsModal(null, "vms") }), " ",
+      h("button", { class: "btn small", text: "🔑 Get API token", title: "Create an API token for the Tenant Admin, with its user name and password",
+        onclick: async () => { try { S.prof = await api("POST", "/api/profiles", { ...S.prof, ...readForm(card) }); tokenModal(); } catch (e) { toast(e.message, true); } } }))));
   const saveFirst = async () => {
     try { S.prof = await api("POST", "/api/profiles", { ...S.prof, ...readForm(card) }); } catch (e) { toast(e.message, true); throw e; }
   };

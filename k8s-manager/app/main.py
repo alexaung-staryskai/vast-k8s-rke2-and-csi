@@ -369,6 +369,44 @@ def demo_files(name: str):
     return demo.files(name, p["demo_namespace"])
 
 
+PLAIN = re.compile(r"^[A-Za-z0-9._@+-]{1,64}$")
+
+
+@app.post("/api/vast/{name}/token")
+def vast_token(name: str, data: dict = Body(...)):
+    """Creates an API token for the Tenant Admin (step 7). The password is used once and not kept.
+    The token is returned once; with use=true it also becomes this profile's VMS token, in memory only."""
+    p = profiles.load(name)
+    user, password, tname = (data.get("user") or "").strip(), data.get("password") or "", (data.get("token_name") or "").strip()
+    if not PLAIN.match(user):
+        raise HTTPException(400, "Enter the Tenant Admin's user name (letters, digits and . _ @ + - only)")
+    if not password or "\n" in password:
+        raise HTTPException(400, "Enter the Tenant Admin's password")
+    if not PLAIN.match(tname):
+        raise HTTPException(400, "The token name may use letters, digits and . _ @ + - only")
+    cmd = f"vastpy: POST /api/apitokens owner={user} name={tname}  (as {user}, tenant {p['tenant']}, on {p['vms']})"
+    try:
+        r = vastapi.create_token(p, user, password, tname)
+    except vastapi.VastError as e:
+        try:
+            jobs.record(name, "vast.token", f"Create VAST API token {tname}", cmd, [str(e)], ok=False, secrets=[password])
+        except Exception:  # noqa: BLE001 - the log entry must not hide the real error
+            pass
+        raise HTTPException(400, str(e))
+    if data.get("use"):
+        SECRETS.setdefault(name, {})["vms"] = r["token"]
+    # The token now exists on VAST and is shown only in this response: a failing log entry must not lose it.
+    try:
+        jobs.record(name, "vast.token", f"Create VAST API token {tname}", cmd,
+                    [f"created token {r['name']} (id {r['id']}) for {r['owner']}" + (f", expires {r['expiry']}" if r["expiry"] else ""),
+                     "The token value was shown once in the app and is not saved." +
+                     (" It is now this profile's VMS token, in memory only." if data.get("use") else "")],
+                    secrets=[password, r["token"]])
+    except Exception:  # noqa: BLE001
+        pass
+    return {**r, "used": bool(data.get("use"))}
+
+
 @app.get("/api/demo/{name}/nfs")
 def demo_nfs(name: str):
     p = profiles.load(name)
@@ -511,7 +549,42 @@ def profile_yamls(name: str):
         files.append({"group": f"Demo pod (namespace {p['demo_namespace']})", "name": f"demo/{fname}",
                       "source": "created by step 8", "modified": None,
                       "content": yaml.dump(m[key], Dumper=Dumper, sort_keys=False, default_flow_style=False, width=120)})
+    files += kmm_yamls(name, p)
     return files
+
+
+KMM_DIR = Path(__file__).resolve().parent.parent / "scripts" / "kmm"
+
+
+def kmm_yamls(name, p):
+    """What step 6.1 (scripts/kmm/kmm.sh install) applies, filled in for this profile as kmm.sh fills it."""
+    env = {}
+    for line in (KMM_DIR / "kmm.env").read_text().splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip()
+    ver, port, cp = env.get("VASTNFS_VERSION", ""), env.get("REGISTRY_PORT", "30500"), p.get("control_plane", "")
+    reg = f"{cp}:{port}"
+    image = f"{reg}/vast-kmm/vastnfs:${{KERNEL_FULL_VERSION}}-vastnfs-{ver}"
+
+    def fill(t):
+        return (t.replace("__IMAGE__", image).replace("__VASTNFS_VERSION__", ver)
+                .replace("__REGISTRY_IMAGE__", env.get("REGISTRY_IMAGE", "")).replace("__PORT__", port))
+    group = "VAST NFS client (KMM, step 6.1)"
+    src = "scripts/kmm/"
+    out = [
+        ("namespace.yaml", "created by kmm.sh install",
+         'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: vast-kmm\n  labels:\n    vast-demo/installed: "true"\n'
+         "    pod-security.kubernetes.io/enforce: privileged\n"),
+        ("registry.yaml", src + "vastnfs/registry.yaml, filled in", fill((KMM_DIR / "vastnfs/registry.yaml").read_text())),
+        ("registries.yaml", "written by kmm.sh install to /etc/rancher/rke2/registries.yaml on each worker (RKE2 setting, not a Kubernetes object)",
+         f'# vast-kmm: written by kmm.sh\nmirrors:\n  "{reg}":\n    endpoint:\n      - "http://{reg}"\n'),
+        ("dockerfile.yaml", src + "vastnfs/dockerfile.yaml", (KMM_DIR / "vastnfs/dockerfile.yaml").read_text()),
+        ("module.yaml", src + f"vastnfs/module.yaml, filled in: VAST NFS {ver}, registry {reg}", fill((KMM_DIR / "vastnfs/module.yaml").read_text())),
+        (f"kmm-{env.get('KMM_VERSION', 'v2.7.0')}.yaml", src + f"kmm-{env.get('KMM_VERSION', 'v2.7.0')}.yaml (the KMM operator, images pinned)",
+         (KMM_DIR / f"kmm-{env.get('KMM_VERSION', 'v2.7.0')}.yaml").read_text()),
+    ]
+    return [{"group": group, "name": f"kmm/{fn}", "source": source, "modified": None, "content": text} for fn, source, text in out]
 
 
 @app.get("/api/yamls/{name}")
