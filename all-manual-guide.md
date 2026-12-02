@@ -24,6 +24,7 @@ do automatically. Use one method or the other for a given cluster.
 - [6. Install Helm](#6-install-helm)
 - [7. Install the COSI controller](#7-install-the-cosi-controller)
 - [8. Install the VAST CSI and COSI drivers](#8-install-the-vast-csi-and-cosi-drivers)
+  - [8.5 Optional: the VAST NFS multipath client (KMM)](#85-optional-the-vast-nfs-multipath-client-kmm)
 - [9. Connect the drivers to VAST](#9-connect-the-drivers-to-vast)
 - [10. Create a pod with a VAST volume and bucket](#10-create-a-pod-with-a-vast-volume-and-bucket)
 - [11. Upload files](#11-upload-files)
@@ -610,51 +611,94 @@ The VAST NFS client is a set of kernel modules that replace the in-tree NFS modu
 the cluster and loads them on each worker. This follows VAST's KMM package for OpenShift,
 [vast-data/openshift-vastnfs-kmm-operator](https://github.com/vast-data/openshift-vastnfs-kmm-operator)
 (docs: [VAST NFS Client Install / Upgrade Using KMM on OpenShift](https://docs.vastdata.com/develop/docs/vast-nfs-client-install-upgrade-using-kmm-on-openshift)).
-On RKE2, four things differ from OpenShift:
+On RKE2, these things differ from OpenShift:
 
 | OpenShift | RKE2 here |
 |---|---|
 | KMM and NFD from OperatorHub | KMM v2.7.0 from `kubectl`, plus cert-manager, which it needs. NFD is not needed |
-| The image is built from the Driver Toolkit (`DTK_AUTO`) | Built from Rocky Linux 9, with the node's exact kernel packages from the Rocky Linux archive |
+| The image is built from the Driver Toolkit (`DTK_AUTO`) | Built from Rocky Linux 9, with the node's exact kernel packages from the Rocky Linux archive, checked against Rocky's signing key |
+| OpenShift builds the image | KMM builds it with kaniko, which does not export `PATH`; the Dockerfile sets it, because VAST's `download.sh` and `build.sh` need it |
 | OpenShift's internal registry | A small registry on the control plane, reached on node port 30500 |
 | SecurityContextConstraints for the service account | Not needed: namespace `vast-kmm` allows privileged pods |
 
 The files are in this project, in `k8s-manager/scripts/kmm/`: `kmm-v2.7.0.yaml` (KMM with pinned images),
 and `vastnfs/` (the Module, the Dockerfile and the registry). `vastnfs/README.md` lists each change from VAST's
-files. `kmm.sh` in that folder does all of this section and its clean-up.
+files. `kmm.sh` in that folder does all of 8.5 and 13.4; the steps below are what it runs.
 
-**Do this before 9.2**, or change the storage class afterwards (see 9.2). Nothing may use an NFS volume on
-the workers while the modules are swapped.
+**When:** after 8.4 and **before 9.2**, so that 9.2 can create the storage class with the multipath options.
+If 9.2 is already done, change the class afterwards (see 9.2). **Nothing may use an NFS volume on the workers**
+while the modules are swapped: delete pods with VAST volumes first.
 
-**[workers]** Check: a Rocky Linux / RHEL 9 kernel, no Secure Boot, no NFS mounts.
+The example control plane is `192.0.2.11`. Run the **[computer]** blocks from the project folder.
+
+#### 8.5.1 Check the workers
+
+**[workers]** A Rocky Linux / RHEL 9 kernel, the same on both, no Secure Boot, no NFS mounts:
 
 ```bash
-uname -r                              # for example 5.14.0-503.14.1.el9_5.x86_64, the same on both
+uname -r                              # for example 5.14.0-503.14.1.el9_5.x86_64
 [ -d /sys/firmware/efi ] && mokutil --sb-state || echo "BIOS boot: no Secure Boot"
 findmnt -t nfs,nfs4                   # must print nothing
+df -h /var/lib/rancher                # about 5 GB free for the build
 ```
 
 With Secure Boot on, the modules must be signed: see VAST's `k8s/overlays/secure-boot`. That is not covered here.
 
-**[computer]** cert-manager, checked against its SHA-256, then KMM:
+The nodes download from `dl.rockylinux.org`, `vast-nfs.s3.amazonaws.com`, Docker Hub, `gcr.io` and `quay.io`.
+
+#### 8.5.2 cert-manager
+
+**[computer]** Download it, check it, and apply it. `--server-side` also completes an earlier run that stopped halfway:
 
 ```bash
 curl -fsSLO https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml
 echo "c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74  cert-manager.yaml" | shasum -a 256 -c
-kubectl create -f cert-manager.yaml
+kubectl apply --server-side -f cert-manager.yaml
 kubectl -n cert-manager wait --for=condition=Available deploy --all --timeout=300s
+```
 
-cd k8s-manager/scripts/kmm                       # in this project
-kubectl create -f kmm-v2.7.0.yaml
+**Wait for its webhook.** cert-manager's pods are ready a little before its webhook has a trusted certificate.
+Creating KMM in that window fails with `x509: certificate signed by unknown authority`. This loop test-creates
+an Issuer (`--dry-run=server`, nothing is created) until the webhook accepts it:
+
+```bash
+for i in $(seq 1 36); do
+  kubectl create --dry-run=server -f - >/dev/null 2>&1 <<'EOF' && { echo "webhook ready"; break; }
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: probe
+  namespace: cert-manager
+spec:
+  selfSigned: {}
+EOF
+  echo "waiting for cert-manager's webhook"; sleep 5
+done
+```
+
+#### 8.5.3 The KMM operator
+
+**[computer]**
+
+```bash
+cd k8s-manager/scripts/kmm
+kubectl apply --server-side -f kmm-v2.7.0.yaml
 kubectl -n kmm-operator-system wait --for=condition=Available deploy --all --timeout=300s
 ```
 
-**[computer]** The namespace and the registry. **[control plane]** first creates the registry's folder:
+A warning about `node-role.kubernetes.io/master` is harmless. If this fails with the x509 error, the webhook was
+not ready yet: run the loop of 8.5.2 again, then this block again.
+
+#### 8.5.4 The registry
+
+**[control plane]** The registry's folder:
 
 ```bash
 mkdir -p /var/lib/vast-kmm/registry
 chcon -R -t container_file_t /var/lib/vast-kmm/registry      # SELinux enforcing only
 ```
+
+**[computer]**
 
 ```bash
 kubectl create namespace vast-kmm
@@ -664,7 +708,9 @@ kubectl -n vast-kmm rollout status deploy/vastnfs-registry
 curl -s http://192.0.2.11:30500/v2/ && echo registry answers
 ```
 
-**[workers]** Let containerd pull from that registry over plain HTTP, one worker at a time:
+#### 8.5.5 Let the workers pull from it
+
+**[workers]** containerd pulls from that registry over plain HTTP. One worker at a time:
 
 ```bash
 cat > /etc/rancher/rke2/registries.yaml <<'EOF'
@@ -675,12 +721,15 @@ mirrors:
 EOF
 chmod 600 /etc/rancher/rke2/registries.yaml
 systemctl restart rke2-agent
+curl -s -o /dev/null -w '%{http_code}\n' http://192.0.2.11:30500/v2/     # 200
 ```
 
-**[computer]** Wait for each worker before the next one: `kubectl wait --for=condition=Ready node/worker-1`.
+**[computer]** Before the next worker: `kubectl wait --for=condition=Ready node/worker-1 --timeout=180s`.
 
-**[computer]** The build instructions and the Module. The latest VAST NFS version is in
-`https://vast-nfs.s3.amazonaws.com/meta.json` (`latest`). Keep `${KERNEL_FULL_VERSION}` as it is: KMM fills it in.
+#### 8.5.6 The build instructions and the Module
+
+**[computer]** The latest VAST NFS version is `latest` in `https://vast-nfs.s3.amazonaws.com/meta.json`. Keep
+`${KERNEL_FULL_VERSION}` as it is, in single quotes: KMM fills it in.
 
 ```bash
 V=4.5.10.hf2
@@ -689,10 +738,13 @@ sed -e "s|__VASTNFS_VERSION__|$V|" \
     -e 's|__IMAGE__|192.0.2.11:30500/vast-kmm/vastnfs:${KERNEL_FULL_VERSION}-vastnfs-'"$V"'|' vastnfs/module.yaml | kubectl apply -f -
 ```
 
-The Module only applies to nodes with the label `vast-demo/vastnfs=true`, so nothing happens yet.
+If the Module is refused because KMM's webhook is not ready yet, wait 10 seconds and apply it again. It only
+applies to nodes with the label `vast-demo/vastnfs=true`, so nothing happens yet.
 
-**[workers]** Free the in-tree NFS modules, as in VAST's `graceful_unload.sh`. KMM removes `rpcrdma` and
-`sunrpc` itself, so those two must be loaded and otherwise unused:
+#### 8.5.7 Free the in-tree NFS modules
+
+**[workers]** As in VAST's `graceful_unload.sh`. KMM removes `rpcrdma` and `sunrpc` itself, so those two must be
+loaded and otherwise unused:
 
 ```bash
 for s in gssproxy rpc-gssd rpc-svcgssd nfs-idmapd rpc-statd nfs-blkmap; do
@@ -704,27 +756,40 @@ modprobe sunrpc; modprobe rpcrdma
 cat /sys/module/sunrpc/refcnt                     # 1: only rpcrdma uses it
 ```
 
-**[computer]** Start it, and watch KMM build the image (10 to 30 minutes the first time) and load it:
+#### 8.5.8 Build and load
+
+**[computer]** Label the workers. KMM builds the image once per kernel (about 5 minutes on these VMs, up to 30),
+pushes it to the registry, and starts a worker pod on each node that loads it:
 
 ```bash
 kubectl label node worker-1 worker-2 vast-demo/vastnfs=true
-kubectl -n vast-kmm get pods -w                   # a build pod, then a worker pod per node
+kubectl -n vast-kmm get pods -w                   # vastnfs-build-..., then a worker pod per node; Ctrl-C when done
 kubectl get nodes -L kmm.node.kubernetes.io/vast-kmm.vastnfs.ready
 ```
 
-Both workers have the label `kmm.node.kubernetes.io/vast-kmm.vastnfs.ready` once it is loaded. If the build pod
-fails, see its log: `kubectl -n vast-kmm logs POD`.
+It is loaded when both workers have the label `kmm.node.kubernetes.io/vast-kmm.vastnfs.ready`.
 
-**[workers]** Check, then start the services again:
+**If the build pod fails**, read its log, fix the cause, and delete the pod. KMM keeps a failed build pod and does
+not build again until it is gone:
+
+```bash
+kubectl -n vast-kmm logs $(kubectl -n vast-kmm get pods -o name | grep -- -build-) | tail -40
+kubectl -n vast-kmm delete pod --field-selector=status.phase=Failed
+```
+
+#### 8.5.9 Check, and start the NFS services again
+
+**[workers]**
 
 ```bash
 cat /sys/module/sunrpc/parameters/nfs_bundle_version      # for example 4.5.10.hf2
 [ -f /root/nfs-stopped ] && systemctl start $(cat /root/nfs-stopped) && rm /root/nfs-stopped
 ```
 
-After a worker reboots, KMM loads the driver again. If its worker pod fails because NFS services are holding
-the in-tree modules, free them as above on that worker.
+Next: 9.2 with the multipath mount options, and 12.5 to see a pod use them.
 
+After a worker reboots, KMM loads the driver again. If its worker pod fails because NFS services hold the in-tree
+modules, free them on that worker (8.5.7), then start the services again (8.5.9).
 ---
 
 ## 9. Connect the drivers to VAST
@@ -1082,6 +1147,23 @@ for p in $(kubectl -n $NS get pods -l app=vast-demo -o name); do kubectl -n $NS 
 kubectl -n $NS scale deploy/vast-demo --replicas=1
 ```
 
+### 12.5 Multipath (only after 8.5)
+
+**[computer]** From inside the demo pod: the VAST NFS client version on its node, the mount options of `/data`,
+and the number of NFS connections the kernel keeps for that mount.
+
+```bash
+kubectl -n $NS exec $POD -c shell -- cat /sys/module/sunrpc/parameters/nfs_bundle_version   # 4.5.10.hf2
+kubectl -n $NS exec $POD -c shell -- sh -c "grep ' /data ' /proc/mounts | cut -d' ' -f4 | tr ',' '\n' | grep -E '^(vers|proto|nconnect|remoteports|addr)='"
+kubectl -n $NS exec $POD -c shell -- sh -c "awk '/^device /{f=index(\$0,\" mounted on /data with fstype nfs\")>0} f && \$1==\"xprt:\"' /proc/self/mountstats | wc -l"
+```
+
+| You see | Means |
+|---|---|
+| a version, `nconnect=8`, `remoteports=` with the pool's VIPs, and 8 connections | Multipath works: the VAST client spreads the volume over every VIP |
+| a version, but no `remoteports` | The VAST client is loaded, but the volume was created with plain options: set them in 9.2, then create the pod again (13.2, then 10) |
+| no version | The in-tree Linux NFS client: one connection to one VIP |
+
 ---
 
 ## 13. Clean up
@@ -1310,6 +1392,11 @@ Network and module differences are in memory and clear on reboot.
 | Bucket claim not ready: `400` about the bucket path | COSI path inside an S3 view | Choose another COSI path (4.2), reinstall the COSI driver |
 | Bucket claim not ready: `404 ... user ... was not found` | The token is a Cluster Admin's | Delete the claim, delete the leftover `bucket-...` user in VAST, replace the token with a Tenant Admin's (9.3) |
 | Bucket access not granted | Bucket not ready yet, or Trash folder access off | Fix the bucket first; turn on Trash folder access (4.1) |
+| 8.5: `x509: certificate signed by unknown authority` from `webhook.cert-manager.io` | cert-manager's webhook was not ready yet | Run the wait loop of 8.5.2, then 8.5.3 again |
+| 8.5: build log says `this script requires a Python interpreter` | An older Dockerfile without `ENV PATH`: kaniko does not export `PATH` | Use this project's `vastnfs/dockerfile.yaml`, apply it again, delete the failed build pod (8.5.8) |
+| 8.5: no new build after a fix | KMM keeps the failed build pod | `kubectl -n vast-kmm delete pod --field-selector=status.phase=Failed` |
+| 8.5: worker or pull pod in `ImagePullBackOff` | containerd does not use plain HTTP for the registry | Check `registries.yaml` on that worker and restart `rke2-agent` (8.5.5) |
+| 8.5: worker pod fails, `could not remove in-tree modules` | NFS mounts, services or `rpc_pipefs` hold `sunrpc` | 8.5.7 on that worker |
 | `kubectl delete pvc` hangs | A pod still uses it | Delete the pod or Deployment first (13.2 order) |
 | `kubectl delete bucketclaim` hangs | A bucket access still uses it | Delete the bucket access first |
 | Views remain on VAST after 13.2 | Claims were deleted after the driver was removed, or Trash folder access is off | Delete the views in the VMS UI; next time keep the 13 order |
