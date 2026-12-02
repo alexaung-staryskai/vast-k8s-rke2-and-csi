@@ -1,0 +1,5 @@
+fastapi==0.165.0
+uvicorn==0.55.0
+python-multipart==0.0.34
+kubernetes==37.0.3
+vastpy==0.3.22

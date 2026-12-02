@@ -577,8 +577,8 @@ keep working while you do it.
 ### 6. Status and revert
 
 ```bash
-./vast.sh status
-./vast.sh revert
+./vast/vast.sh status
+./vast/vast.sh revert
 ```
 
 Revert refuses while VAST volumes, snapshots or buckets exist, so nothing is left behind on VAST.

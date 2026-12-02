@@ -1,0 +1,10 @@
+# Tenant: __TENANT__. Deleting this claim deletes the bucket and its data on VAST.
+apiVersion: objectstorage.k8s.io/v1alpha1
+kind: BucketClaim
+metadata:
+  name: vast-bucket
+  namespace: vast-demo-cosi
+spec:
+  bucketClassName: vast-s3
+  protocols:
+    - s3

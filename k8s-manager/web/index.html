@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="k8sm-token" content="__K8SM_TOKEN__">
+<title>k8s-manager · VAST CSI + COSI demo</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">⎈</span> k8s-manager <span class="sub">VAST CSI + COSI demo</span></div>
+  <div class="top-right">
+    <label class="profile-pick">Profile <select id="profile-select"></select></label>
+    <button id="secrets-btn" class="pill" title="Passwords and tokens are kept in memory only">🔒 Secrets</button>
+    <button id="present-btn" class="pill" title="Larger text for presenting">Aa</button>
+    <button id="restart-btn" class="pill" title="Restart k8s-manager">⟳ Restart app</button>
+    <span id="job-pill" class="pill job-pill hidden"></span>
+  </div>
+</header>
+<div class="layout">
+  <nav class="steps" id="steps"></nav>
+  <main id="main"></main>
+</div>
+<section class="console hidden" id="console">
+  <div class="console-head">
+    <span class="spinner hidden" id="console-spin"></span>
+    <span class="console-title" id="console-title"></span>
+    <span class="console-status" id="console-status"></span>
+    <span class="console-elapsed" id="console-elapsed"></span>
+    <span class="grow"></span>
+    <label class="small"><input type="checkbox" id="console-full"> Full log</label>
+    <button class="btn ghost small" id="console-copy" title="Copy the whole output">⧉ Copy</button>
+    <button class="btn ghost small" id="console-cmd">Show command</button>
+    <button class="btn danger small hidden" id="console-cancel">Cancel</button>
+    <button class="btn ghost small" id="console-close">✕</button>
+  </div>
+  <div class="progress hidden" id="console-progress"><span></span></div>
+  <pre class="console-cmdline hidden" id="console-cmdline"></pre>
+  <div class="console-body" id="console-body"></div>
+  <div class="working hidden" id="console-working"><span class="dots"><i></i><i></i><i></i></span><span id="console-working-text">Working</span></div>
+</section>
+<div class="modal-bg hidden" id="modal-bg"><div class="modal" id="modal"></div></div>
+<div class="toast hidden" id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

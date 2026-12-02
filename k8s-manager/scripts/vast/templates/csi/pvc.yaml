@@ -1,0 +1,13 @@
+# Tenant: __TENANT__. Deleting this claim deletes its data on VAST.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vast-pvc
+  namespace: vast-demo-csi
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: vast-nfs

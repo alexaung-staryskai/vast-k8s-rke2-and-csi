@@ -4,3 +4,4 @@
 kubeconfig
 rke2/state/
 rke2/config.local.env
+my-notes.md

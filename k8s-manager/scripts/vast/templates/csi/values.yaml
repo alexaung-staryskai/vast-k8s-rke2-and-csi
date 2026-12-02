@@ -1,0 +1,17 @@
+# Helm values for the VAST CSI driver.
+verifySsl: true
+node:
+  propagateHostMountOptions: false
+storageClasses:
+  vast-nfs:
+    secretName: vast-mgmt
+    secretNamespace: vast-csi
+    vipPool: "__VIP_POOL__"
+    viewPolicy: "__NFS_POLICY__"
+    storagePath: "__PATH__/csi"
+    setDefaultStorageClass: false
+snapshotClasses:
+  vast-snapshot:
+    secretName: vast-mgmt
+    secretNamespace: vast-csi
+    setDefaultSnapshotClass: false

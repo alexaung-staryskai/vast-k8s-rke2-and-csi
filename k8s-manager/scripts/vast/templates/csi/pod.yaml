@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: csi-fs-pod
+  namespace: vast-demo-csi
+spec:
+  containers:
+    - name: app-container
+      image: nginx:1.28-alpine
+      volumeMounts:
+        - name: data
+          mountPath: /mnt/data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: vast-pvc
