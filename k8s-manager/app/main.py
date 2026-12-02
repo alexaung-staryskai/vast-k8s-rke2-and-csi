@@ -1,6 +1,7 @@
 """k8s-manager web server. Listens on 127.0.0.1 only (see run.sh)."""
 import asyncio
 import os
+import re
 import platform
 import secrets
 import socket
@@ -459,6 +460,102 @@ async def cleanup_files(name: str, data: dict = Body(...)):
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     return job.view()
+
+
+# ---------- Log tab: the profile's YAML files ("Yamls")
+
+ORDER = {"values.yaml": 0, "namespace.yaml": 1, "pvc.yaml": 2, "pod.yaml": 3, "bucketclaim.yaml": 2, "bucketaccess.yaml": 3}
+
+
+def profile_yamls(name: str):
+    import yaml
+
+    class Dumper(yaml.SafeDumper):
+        pass
+
+    def text(d, v):  # multi-line strings, such as the S3 helper script, as readable blocks
+        return d.represent_scalar("tag:yaml.org,2002:str", v, style="|" if "\n" in v else None)
+    Dumper.add_representer(str, text)
+    p = profiles.load(name)
+    gen = profiles.folder(name) / "generated"
+    files = []
+    # Written by vast.sh configure: driver settings and example claims. They contain no password or token.
+    for f in sorted(gen.glob("*/*/*.yaml"), key=lambda f: (f.parent.parent.name, f.parent.name != "csi", ORDER.get(f.name, 9), f.name)):
+        if f.is_symlink() or not f.is_file():
+            continue
+        rel = f.relative_to(gen)
+        files.append({"group": f"Configure ({rel.parts[1].upper()}, tenant {rel.parts[0]})", "name": f"{rel.parts[1]}/{f.name}",
+                      "source": f"profiles/{name}/generated/{rel}", "modified": f.stat().st_mtime,
+                      "content": f.read_text(errors="replace")})
+    # What step 8 creates, from the same code.
+    m = demo.manifests(p["demo_namespace"], True, p["s3_scheme"])
+    for key, fname in (("namespace", "namespace.yaml"), ("pvc", "pvc.yaml"), ("claim", "bucketclaim.yaml"),
+                       ("access", "bucketaccess.yaml"), ("tools", "configmap-s3-helper.yaml"), ("deployment", "deployment.yaml")):
+        files.append({"group": f"Demo pod (namespace {p['demo_namespace']})", "name": f"demo/{fname}",
+                      "source": "created by step 8", "modified": None,
+                      "content": yaml.dump(m[key], Dumper=Dumper, sort_keys=False, default_flow_style=False, width=120)})
+    return files
+
+
+@app.get("/api/yamls/{name}")
+def yamls(name: str):
+    return {"files": profile_yamls(name)}
+
+
+# Saved copies: the YAML files and the start-to-end script, kept in the profile's logs folder.
+SAVED_DIR = re.compile(r"^[0-9]{8}-[0-9]{6}-saved-[0-9a-f]{6}$")
+
+
+@app.post("/api/logs/{name}/save")
+def save_files(name: str):
+    import json as _json
+    import uuid
+    from datetime import datetime
+    profiles.load(name)
+    logs = profiles.folder(name) / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    base = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-saved-{uuid.uuid4().hex[:6]}"
+    folder = logs / base
+    folder.mkdir(mode=0o700)
+    files = profile_yamls(name)
+    script_name, script = export.build(name)
+    files.append({"group": "Start-to-end script", "name": script_name, "source": "downloaded from step 1", "modified": None,
+                  "content": script})
+    saved = []
+    for f in files:
+        rel = f["name"] if f["group"] != "Start-to-end script" else script_name
+        target = folder / ("configure/" + rel if f["group"].startswith("Configure") else rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f["content"])
+        if rel.endswith(".sh"):
+            target.chmod(0o700)
+        saved.append({"group": f["group"], "name": f["name"], "path": str(target.relative_to(folder)), "source": f["source"]})
+    now = time.time()
+    lines = [f"$ save the YAML files and the start-to-end script of profile {name}",
+             f"== saved {len(saved)} files in profiles/{name}/logs/{base}/"]
+    lines += [f"  ok    {x['path']}" for x in saved]
+    lines.append("--- ok after 0 s")
+    (logs / f"{base}.log").write_text("\n".join(lines) + "\n")
+    (logs / f"{base}.json").write_text(_json.dumps({
+        "id": base, "action": "saved", "title": f"Saved YAMLs and script ({len(saved)} files)",
+        "command": f"profiles/{name}/logs/{base}/", "status": "ok", "started": now, "ended": now, "files": saved}))
+    return {"file": f"{base}.log", "files": len(saved)}
+
+
+@app.get("/api/logs/{name}/saved/{base}")
+def saved_files(name: str, base: str):
+    import json as _json
+    if not SAVED_DIR.match(base):
+        raise HTTPException(400, "bad name")
+    logs = profiles.folder(name) / "logs"
+    meta = _json.loads((logs / f"{base}.json").read_text())
+    out = []
+    for x in meta.get("files", []):
+        f = (logs / base / x["path"]).resolve()
+        if not str(f).startswith(str((logs / base).resolve()) + "/") or not f.is_file():
+            continue
+        out.append({**x, "modified": meta.get("started"), "content": f.read_text(errors="replace")})
+    return {"files": out, "folder": f"profiles/{name}/logs/{base}/"}
 
 
 # ---------- Log tab

@@ -318,6 +318,16 @@ The last item of the step list. Every execution in the profile is kept here, als
 
 A running execution updates live. The files are in `k8s-manager/profiles/NAME/logs/`.
 
+**Yamls**, pinned at the top of the list, shows the profile's current YAML files: the driver settings and
+example claims written by configure (step 7), and the objects the demo pod uses (step 8). Pick a file to see
+it, and copy or download it, or download all of them as one multi-document file. They contain no password
+or token.
+
+**💾 Save YAMLs + script** saves a copy of those YAML files and the
+[start-to-end script](#start-to-end-script) into the profile's logs folder, as a new entry in the list. The
+copy keeps the files as they were at that moment, and stays after the app restarts and after any clean-up.
+The files are in `k8s-manager/profiles/NAME/logs/DATE-saved-ID/`.
+
 ## Start-to-end script
 
 Step 1 has **⬇ Download k8sm-NAME.sh**: a bash script with the profile's settings that runs the same steps

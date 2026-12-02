@@ -244,3 +244,24 @@ table.k td:first-child { min-width: 220px; }
 .count-bar { height: 6px; background: #e4e8ef; border-radius: 3px; overflow: hidden; margin: 6px 0 12px; }
 .count-bar span { display: block; height: 100%; width: 100%; background: var(--brand); transform-origin: left; animation: drain 5s linear forwards; }
 @keyframes drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+
+/* step 9 lookup in progress */
+.lookup { display: flex; align-items: center; gap: 10px; padding: 10px 14px; margin-bottom: 14px; border-radius: 8px; background: #efe9fd; color: #4b3a99; font-weight: 550; }
+.side.skel { display: flex; flex-direction: column; gap: 9px; min-height: 120px; }
+.side.skel i { display: block; height: 12px; border-radius: 6px; background: linear-gradient(90deg, #eceff4 25%, #dde2ea 50%, #eceff4 75%); background-size: 200% 100%; animation: shimmer 1.3s linear infinite; }
+.side.skel i:nth-child(1) { width: 40%; height: 15px; } .side.skel i:nth-child(2) { width: 85%; } .side.skel i:nth-child(3) { width: 65%; } .side.skel i:nth-child(4) { width: 75%; }
+@keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
+/* Log tab: Yamls */
+.mail-item.pinned { background: #f7f9ff; }
+.mail-item.pinned.sel { background: #dfe9fd; }
+.yaml-files { margin: 10px 0 6px; display: flex; flex-direction: column; gap: 6px; }
+.yaml-group { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.yaml-gname { font-size: .8em; color: var(--muted); min-width: 230px; font-weight: 600; }
+.yaml-group .presets { margin: 0; }
+.yaml-body { margin: 0; white-space: pre; color: #d6deeb; line-height: 1.5; }
+
+/* Log tab: the content area fills the space under the header and scrolls (flex children need min-height: 0) */
+.mail-list, .mail-read { min-height: 0; overflow: hidden; }
+.mail-body { min-height: 0; overflow: auto; }
+.mail-head { flex: none; max-height: 55%; overflow: auto; }

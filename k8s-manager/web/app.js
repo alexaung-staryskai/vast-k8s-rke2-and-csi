@@ -823,15 +823,36 @@ function vViews() {
   const lock = lockBox("views");
   const out = h("div", {});
   const scope = h("select", {}, h("option", { value: "demo", text: "The demo pod's volume and bucket" }), h("option", { value: "all", text: "All VAST volumes and buckets" }));
-  const look = async () => {
-    out.replaceChildren(h("div", { class: "muted", text: "Asking VMS…" }));
+  const btn = h("button", { class: "btn", text: "Look up on VAST", disabled: !!lock, onclick: () => needSecret("vms", look) });
+  async function look() {
+    if (btn.classList.contains("is-running")) return;
+    btn.disabled = true; btn.classList.add("is-running"); scope.disabled = true;
+    btn.replaceChildren(h("span", { class: "spinner" }), " Looking up…");
+    // What the server does, in order; shown one after another while waiting.
+    const stages = ["Reading the volumes and buckets from Kubernetes", "Asking VMS for the views of the tenant",
+      "Asking VMS for the quotas", "Matching each claim to its VAST view"];
+    const stageEl = h("span", { text: stages[0] }), timeEl = h("span", { class: "mono muted", text: "0 s" });
+    const skel = () => h("div", { class: "map" }, h("div", { class: "side skel" }, h("i"), h("i"), h("i")),
+      h("div", { class: "arrow", text: "⇄" }), h("div", { class: "side vast-side skel" }, h("i"), h("i"), h("i"), h("i")));
+    out.replaceChildren(h("div", { class: "lookup" }, h("span", { class: "spinner dark" }), stageEl, h("span", { class: "grow" }), timeEl),
+      skel(), skel());
+    const t0 = Date.now();
+    const tick = setInterval(() => {
+      const sec = Math.floor((Date.now() - t0) / 1000);
+      timeEl.textContent = sec + " s";
+      stageEl.textContent = stages[Math.min(stages.length - 1, Math.floor(sec / 2))] + "…";
+    }, 500);
     try { S.views = await api("GET", `/api/vast/${S.profile}/views?scope=${scope.value}`); drawViews(out); renderNav(); }
     catch (e) { out.replaceChildren(h("div", { class: "notice bad", text: e.message })); }
-  };
+    finally {
+      clearInterval(tick);
+      btn.classList.remove("is-running"); btn.disabled = false; scope.disabled = false; btn.textContent = "Look up on VAST";
+    }
+  }
   if (S.views) drawViews(out);
   return page("9. Views on VAST", "Looks up, read-only, the VAST views that the drivers created for the Kubernetes claims.",
     "each Kubernetes volume is a VAST view with a quota, and each bucket is an S3 view, in the tenant and under the chosen path.", lock,
-    h("div", { class: "row" }, scope, h("button", { class: "btn", text: "Look up on VAST", disabled: !!lock, onclick: () => needSecret("vms", look) })), h("p"), out);
+    h("div", { class: "row" }, scope, btn), h("p"), out);
 }
 function drawViews(out) {
   const v = S.views;
@@ -1067,7 +1088,8 @@ function vCleanup() {
 }
 
 // ---------- Log tab (list 30%, content 70%)
-const ACTION_ICON = (a) => a.startsWith("rke2.") ? "⎈" : a.startsWith("vast.") ? "▣" : a.startsWith("cleanup.") ? "🧹" : a.startsWith("pod.") ? ">_" : a.startsWith("demo.") ? "◉" : "•";
+const YAMLS = "__yamls__";
+const ACTION_ICON = (a) => a === "saved" ? "💾" : a.startsWith("rke2.") ? "⎈" : a.startsWith("vast.") ? "▣" : a.startsWith("cleanup.") ? "🧹" : a.startsWith("pod.") ? ">_" : a.startsWith("demo.") ? "◉" : "•";
 function vLog() {
   S.logv = S.logv || { items: [], sel: "", q: "", status: "", full: true };
   const L = S.logv;
@@ -1091,18 +1113,25 @@ function vLog() {
     const f = L.q.toLowerCase();
     const rows = L.items.filter((x) => (!L.status || x.status === L.status) &&
       (!f || `${x.title} ${x.command || ""} ${x.action}`.toLowerCase().includes(f)));
-    const kids = []; let day = "";
+    const kids = [h("div", { class: "mail-day", text: "Profile" }),
+      h("div", { class: "mail-item pinned" + (L.sel === YAMLS ? " sel" : ""), onclick: () => { L.sel = YAMLS; drawList(); openYamls(); } },
+        h("div", { class: "top" }, h("span", { text: "📄" }), h("span", { class: "t", text: "Yamls" }), chip("info", "files")),
+        h("div", { class: "sub", text: "YAML files of profile " + S.profile }),
+        h("div", { class: "prev", text: "Driver settings and claims from configure, and the demo pod's objects" }))];
+    let day = "";
     for (const x of rows) {
       const d = dayOf(x.started || 0);
       if (d !== day) { day = d; kids.push(h("div", { class: "mail-day", text: d })); }
-      kids.push(h("div", { class: "mail-item" + (L.sel === x.file ? " sel" : ""), onclick: () => { L.sel = x.file; drawList(); openLog(x.file); } },
+      kids.push(h("div", { class: "mail-item" + (L.sel === x.file ? " sel" : ""), onclick: () => { L.sel = x.file; drawList(); openEntry(x.file); } },
         h("div", { class: "top" }, h("span", { text: ACTION_ICON(x.action || "") }), h("span", { class: "t", text: x.title || x.action }),
           x.status === "running" ? h("span", { class: "chip run" }, h("span", { class: "spinner dark" }), "running") : chip(x.status === "interrupted" ? "warn" : statusKind(x.status), x.status || "?"),
           h("span", { class: "when", text: when(x.started || 0) })),
         h("div", { class: "sub", text: x.command || x.action }),
         x.preview ? h("div", { class: "prev", text: x.preview }) : null));
     }
-    items.replaceChildren(...(kids.length ? kids : [h("div", { class: "empty", text: L.items.length ? "No matches" : "Nothing has run yet in this profile" })]));
+    if (!rows.length) kids.push(h("div", { class: "mail-day", text: "Executions" }),
+      h("div", { class: "empty", text: L.items.length ? "No matches" : "Nothing has run yet in this profile" }));
+    items.replaceChildren(...kids);
   }
   async function loadList() {
     try { L.items = (await api("GET", `/api/logs/${S.profile}`)).logs; drawList(); }
@@ -1140,10 +1169,79 @@ function vLog() {
     };
     poll();
   }
-  const view = h("div", { class: "mail" }, h("div", { class: "mail-list" }, h("div", { class: "mail-tools" }, q, st), items), read);
+  function openEntry(file) {
+    const x = L.items.find((i) => i.file === file);
+    if (x && x.action === "saved") openSaved(file); else openLog(file);
+  }
+  async function saveNow() {
+    try {
+      const r = await api("POST", `/api/logs/${S.profile}/save`);
+      toast(`Saved ${r.files} files in the profile's logs folder`);
+      await loadList(); L.sel = r.file; drawList(); openSaved(r.file);
+    } catch (e) { toast(e.message, true); }
+  }
+  async function openSaved(file) {
+    clearTimeout(L.timer);
+    read.replaceChildren(h("div", { class: "mail-empty" }, h("span", { class: "spinner dark" })));
+    const base = file.replace(/\.log$/, ""), x = L.items.find((i) => i.file === file) || {};
+    let r;
+    try { r = await api("GET", `/api/logs/${S.profile}/saved/${encodeURIComponent(base)}`); }
+    catch (e) { read.replaceChildren(h("div", { class: "notice bad", text: e.message })); return; }
+    if (L.sel !== file) return;
+    showFiles(r.files, { title: "Saved YAMLs and script", key: "saved-" + base, zip: `${S.profile}-${base}`,
+      meta: ["Saved " + (x.started ? new Date(x.started * 1000).toLocaleString() : ""), r.folder],
+      note: "A copy: it stays as it was, also after restarts and clean-up" });
+  }
+  async function openYamls() {
+    clearTimeout(L.timer);
+    read.replaceChildren(h("div", { class: "mail-empty" }, h("span", { class: "spinner dark" })));
+    let files;
+    try { files = (await api("GET", `/api/yamls/${S.profile}`)).files; }
+    catch (e) { read.replaceChildren(h("div", { class: "notice bad", text: e.message })); return; }
+    if (L.sel !== YAMLS) return;
+    showFiles(files, { title: "Yamls", key: "yamls", zip: `${S.profile}-yamls`, meta: ["Profile " + S.profile, "Current files"],
+      note: "No passwords or tokens: the token is only in the cluster's secrets", save: true });
+  }
+  function showFiles(files, o) {
+    L.pick = L.pick || {};
+    let cur = files.some((f) => f.name === L.pick[o.key]) ? L.pick[o.key] : (files[0] || {}).name;
+    const yamlFiles = files.filter((f) => /\.ya?ml$/.test(f.name));
+    const all = () => yamlFiles.map((f) => `# ${f.name}  (${f.source})\n${f.content.replace(/\n+$/, "")}`).join("\n---\n") + "\n";
+    const save = (name, text) => {
+      const a = h("a", { href: URL.createObjectURL(new Blob([text], { type: "text/yaml" })), download: name });
+      document.body.append(a); a.click(); a.remove();
+    };
+    const chooser = h("div", { class: "yaml-files" });
+    const head = h("div", { class: "mail-head" });
+    const body = h("pre", { class: "mail-body yaml-body" });
+    const draw = () => {
+      const f = files.find((x) => x.name === cur);
+      const groups = [...new Set(files.map((x) => x.group))];
+      chooser.replaceChildren(...groups.map((g) => h("div", { class: "yaml-group" }, h("div", { class: "yaml-gname", text: g }),
+        h("div", { class: "presets" }, ...files.filter((x) => x.group === g).map((x) =>
+          h("button", { class: "btn small" + (x.name === cur ? "" : " ghost"), text: x.name.split("/").pop(), onclick: () => { cur = L.pick[o.key] = x.name; draw(); } }))))));
+      head.replaceChildren(
+        h("h2", {}, h("span", { text: o.title }), chip("info", `${files.length} files`), h("span", { class: "grow" }),
+          o.save ? h("button", { class: "btn small", text: "💾 Save YAMLs + script to the log", onclick: saveNow }) : null),
+        h("div", { class: "meta" }, ...o.meta.map((m) => h("span", { class: "mono", text: m })), h("span", { text: o.note })),
+        chooser,
+        f ? h("div", { class: "row" }, h("b", { class: "mono", text: f.name }), h("span", { class: "muted small mono", text: f.source }),
+          f.modified ? h("span", { class: "muted small", text: "saved " + new Date(f.modified * 1000).toLocaleString() }) : null,
+          h("span", { class: "grow" }),
+          h("button", { class: "btn ghost small", text: "⧉ Copy", onclick: () => copyText(f.content) }),
+          h("button", { class: "btn ghost small", text: "⬇ Download", onclick: () => save(f.name.replace("/", "-"), f.content) }),
+          h("button", { class: "btn ghost small", text: "⬇ All YAMLs", title: "Every YAML file in one multi-document file", onclick: () => save(`${o.zip}.yaml`, all()) })) : null);
+      body.textContent = f ? f.content : "No YAML files yet. Configure creates them in step 7.";
+      body.scrollTop = 0;
+    };
+    read.replaceChildren(head, body);
+    draw();
+  }
+  const saveBtn = h("button", { class: "btn small", title: "Save a copy of the YAML files and the start-to-end script in this profile's logs folder", text: "💾 Save YAMLs + script", onclick: saveNow });
+  const view = h("div", { class: "mail" }, h("div", { class: "mail-list" }, h("div", { class: "mail-tools" }, q, st), h("div", { class: "mail-tools" }, saveBtn), items), read);
   loadList().then(() => {
     if (!L.sel && L.items.length) { L.sel = L.items[0].file; drawList(); }
-    if (L.sel) openLog(L.sel);
+    if (L.sel === YAMLS) openYamls(); else if (L.sel) openEntry(L.sel);
   });
   S.refresher = setInterval(() => { if (!document.hidden) loadList(); }, 4000);
   return page("Log", "Every execution in this profile: script runs, tasks, uploads, restarts and shell commands, with their full output. Kept in the profile's logs folder.",
