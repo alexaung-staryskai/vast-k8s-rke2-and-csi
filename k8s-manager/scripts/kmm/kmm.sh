@@ -196,6 +196,22 @@ do_status(){
   say "KMM operator"; k -n kmm-operator-system get pods 2>&1 || true
   say "cert-manager"; k -n cert-manager get pods 2>&1 || true; }
 
+# KMM keeps, per node, a record (NodeModulesConfig status) of what it loaded, and unloads what is recorded but no
+# longer wanted. Once the Module is out of a node's spec and the modules are already unloaded, drop that record.
+forget_loaded(){ local n i j names
+  for n in $WORKERS; do
+    for i in $(seq 1 30); do
+      k get nmc "$n" --ignore-not-found -o "'jsonpath={range .spec.modules[*]}{.namespace}/{.name} {end}'" | grep -q "vast-kmm/vastnfs" || break; sleep 2; done
+    names=$(k get nmc "$n" --ignore-not-found -o "'jsonpath={range .status.modules[*]}{.namespace}/{.name} {end}'") || die "the cluster did not answer"
+    j=0; for i in $names; do
+      if [ "$i" = vast-kmm/vastnfs ]; then
+        k patch nmc "$n" --subresource=status --type=json -p "'[{\"op\":\"test\",\"path\":\"/status/modules/$j/name\",\"value\":\"vastnfs\"},{\"op\":\"remove\",\"path\":\"/status/modules/$j\"}]'" >/dev/null ||
+          die "could not clear KMM's record on $n"
+        echo "  ok    $n: KMM's record of the loaded modules cleared"; break; fi
+      j=$((j+1)); done
+  done
+  for i in $(k -n vast-kmm get pods -o name | grep '/kmm-worker-' || true); do k -n vast-kmm delete "$i" --wait=false >/dev/null 2>&1 || true; done; }
+
 do_revert(){ local n v any=0 i
   for n in $NODES; do [ "$(rt "$n" "sh -c 'test -d /var/lib/vast-kmm && echo yes || echo no'" </dev/null)" = no ] || any=1; done
   for v in vast-kmm cert-manager; do ! exists ns $v || ! ours ns $v || any=1; done
@@ -208,10 +224,20 @@ do_revert(){ local n v any=0 i
   confirm "This unloads the VAST NFS client from $W1_IP and $W2_IP and removes the registry, KMM and cert-manager that install added." revert
   if exists crd $MOD && exists "-n vast-kmm $MOD" vastnfs; then
     say "unloading VAST NFS"
-    for n in $WORKERS; do echo "$n:"; nd "$n" unhold </dev/null || die "cannot free the NFS modules on $n"; done
-    k -n vast-kmm delete $MOD vastnfs --wait=true --timeout=300s --request-timeout=0 || die "the Module was not deleted. See ./kmm.sh status"
-    for i in $(seq 1 30); do [ "$(ready_count)" = 0 ] && break; sleep 10; done
-    [ "$(ready_count)" = 0 ] || die "KMM did not unload the driver within 5 minutes. See ./kmm.sh status"
+    # KMM's own unload ('modprobe -r sunrpc rpcrdma ...', sunrpc first) always fails while the other NFS modules
+    # hold sunrpc, so its unload pods crash and the Module stays. We unload the modules ourselves, then tell KMM.
+    for n in $WORKERS; do echo "$n:"; nd "$n" unhold </dev/null || die "cannot free the NFS modules on $n"
+      nd "$n" unload </dev/null || die "cannot unload VAST NFS on $n. See ./kmm.sh status"; done
+    k -n vast-kmm delete $MOD vastnfs --wait=false >/dev/null || die "the Module could not be deleted"
+    echo "  ok    Module vastnfs marked for deletion"
+    forget_loaded
+    k -n vast-kmm wait --for=delete $MOD/vastnfs --timeout=180s --request-timeout=0 >/dev/null 2>&1 ||
+      { echo "  warn  KMM kept its finalizer although the modules are unloaded: removing it"
+        k -n vast-kmm patch $MOD vastnfs --type=merge -p "'{\"metadata\":{\"finalizers\":null}}'" >/dev/null 2>&1 || true
+        k -n vast-kmm wait --for=delete $MOD/vastnfs --timeout=60s --request-timeout=0 >/dev/null || die "the Module was not deleted. See ./kmm.sh status"; }
+    echo "  ok    Module vastnfs deleted"
+    for i in $(seq 1 12); do [ "$(ready_count)" = 0 ] && break; sleep 5; done
+    [ "$(ready_count)" = 0 ] || k label node $WORKERS "$READY-" >/dev/null 2>&1 || true
     echo "  ok    unloaded"; fi
   k label node $WORKERS vast-demo/vastnfs- >/dev/null 2>&1 || true
   for n in $WORKERS; do nd "$n" rehold </dev/null >/dev/null || true; done

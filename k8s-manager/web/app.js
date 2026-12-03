@@ -902,10 +902,13 @@ function openDrawer(p, tab) {
       h("span", { class: "grow" }), h("button", { class: "icon-btn", text: "✕", onclick: () => { closeDrawer(); kmDraw(); } })), tabs, body);
   document.body.append(d);
   const draw = () => {
-    tabs.replaceChildren(...[["overview", "Overview"], ["events", "Events"], ["logs", "Logs"], ["shell", "Shell"]].map(([id, t]) =>
+    const list = [["overview", "Overview"], ["events", "Events"], ["logs", "Logs"], ["shell", "Shell"]];
+    if (isDemoPod(p)) list.push(["files", "Files"], ["bench", "Benchmark"]);
+    if (!list.some(([id]) => id === S.km.tab)) S.km.tab = "overview";
+    tabs.replaceChildren(...list.map(([id, t]) =>
       h("button", { class: S.km.tab === id ? "active" : "", text: t, onclick: () => { S.km.tab = id; draw(); } })));
     body.replaceChildren(h("div", { class: "muted", text: "Loading…" }));
-    ({ overview: drawOverview, events: drawEvents, logs: drawLogs, shell: drawShell })[S.km.tab](body);
+    ({ overview: drawOverview, events: drawEvents, logs: drawLogs, shell: drawShell, files: drawPodFiles, bench: drawBench })[S.km.tab](body);
   };
   S.drawerDraw = draw;
   draw(); kmDraw();
@@ -950,6 +953,240 @@ async function drawLogs(body) {
   sel.addEventListener("change", load);
   body.replaceChildren(h("div", { class: "row" }, "Container ", sel, h("button", { class: "btn ghost small", text: "⟳ Reload", onclick: load })), out);
   load();
+}
+// ---------- the demo pod's uploaded files: list, download, delete (pod drawer and step 10)
+const isDemoPod = (p) => !!S.prof && p.namespace === S.prof.demo_namespace && p.owner === "vast-demo";
+async function downloadDemoFile(where, name, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = "…"; }
+  try {
+    const r = await fetch(`/api/demo/${S.profile}/file?where=${where}&file=${encodeURIComponent(name)}`, { headers: { "X-K8SM-Token": TOKEN } });
+    if (!r.ok) { let m = r.statusText; try { m = (await r.json()).detail || m; } catch (e) { /* not JSON */ } throw new Error(m); }
+    const url = URL.createObjectURL(await r.blob());
+    const a = h("a", { href: url, download: name });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    toast(`Downloaded ${name} from ${where === "bucket" ? "the S3 bucket" : "/data"}`);
+  } catch (e) { toast(e.message, true); }
+  if (btn) { btn.disabled = false; btn.textContent = "⬇"; }
+}
+function deleteDemoFile(where, name, after) {
+  const what = where === "bucket" ? `the object ${name} in the VAST S3 bucket` : `/data/${name} on the VAST volume`;
+  const go = h("button", { class: "btn danger", text: "Delete", onclick: async () => {
+    go.disabled = true; go.textContent = "Deleting…";
+    try { const r = await api("POST", `/api/demo/${S.profile}/file/delete`, { where, file: name }); closeModal(); toast("Deleted " + r.deleted); after && after(); }
+    catch (e) { closeModal(); toast(e.message, true); }
+  } });
+  modal(h("div", {}, h("h3", { text: "Delete " + name }), h("p", { text: `This deletes ${what}, through the demo pod. It cannot be undone.` }),
+    h("div", { class: "btns" }, h("button", { class: "btn ghost", text: "Cancel", onclick: closeModal }), go)));
+  go.focus();
+}
+function fileActions(where, name, after) {
+  const dl = h("button", { class: "icon-act", text: "⬇", title: "Download " + name, "aria-label": "Download " + name });
+  dl.onclick = () => downloadDemoFile(where, name, dl);
+  return h("span", { class: "file-acts" }, dl,
+    h("button", { class: "icon-act bad", text: "🗑", title: "Delete " + name, "aria-label": "Delete " + name, onclick: () => deleteDemoFile(where, name, after) }));
+}
+// One row per file: the name, then size and date on a second line, and the two actions on the right.
+// Narrow enough for the half-width cards of step 10 and the pod drawer.
+function fileList(head, items, where, after) {
+  return h("table", { class: "k files" }, h("thead", {}, h("tr", {}, h("th", { text: head }), h("th", {}))),
+    h("tbody", {}, ...items.map((x) => h("tr", {},
+      h("td", {}, h("div", { class: "mono fname", text: x.name }), h("div", { class: "muted small", text: `${bytes(x.size) || "0 B"}  ·  ${x.when}` })),
+      h("td", { class: "acts" }, fileActions(where, x.name, after))))));
+}
+function demoFileTables(f, after) {
+  const vol = f.files.length ? fileList("File on /data", [...f.files].sort((a, b) => b.mtime - a.mtime)
+    .map((x) => ({ name: x.name, size: x.size, when: new Date(x.mtime * 1000).toLocaleString() })), "volume", after) : h("div", { class: "empty", text: "No files yet" });
+  let bkt = null;
+  if (f.bucket) {
+    bkt = f.bucket.error ? h("div", { class: "notice bad", text: f.bucket.error }) :
+      f.bucket.objects.length ? fileList("Object", f.bucket.objects.map((o) => ({ name: o.name, size: o.size, when: o.modified ? new Date(o.modified).toLocaleString() : "" })), "bucket", after)
+        : h("div", { class: "empty", text: "No objects yet" });
+  }
+  return { vol, bkt };
+}
+// Upload to /data (and the bucket): step 10 and the pod drawer's Files tab.
+function uploadBox(hasBucket, after, compact, who) {
+  const fileIn = h("input", { type: "file" });
+  const rename = h("input", { type: "text", placeholder: "Name on VAST (optional)", spellcheck: "false" });
+  const toBucket = h("input", { type: "checkbox", checked: !!hasBucket, disabled: !hasBucket });
+  const upBtn = h("button", { class: "btn", text: "Upload" });
+  const picked = h("span", { class: "small mono" });
+  fileIn.addEventListener("change", () => { picked.textContent = fileIn.files.length ? `${fileIn.files[0].name} (${bytes(fileIn.files[0].size)})` : ""; });
+  const drop = h("div", { class: "drop" + (compact ? " compact" : "") }, "Drop a file here, or choose one: ", fileIn);
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); if (e.dataTransfer.files.length) { fileIn.files = e.dataTransfer.files; fileIn.dispatchEvent(new Event("change")); } });
+  const send = async (file, name) => {
+    if (file.size > 20 * 1024 * 1024) return toast("Files up to 20 MB", true);
+    const fd = new FormData(); fd.append("file", file, file.name); fd.append("to_bucket", toBucket.checked ? "true" : "false"); fd.append("rename", name || "");
+    upBtn.disabled = true; upBtn.textContent = "Uploading…";
+    try { const r = await api("POST", `/api/demo/${S.profile}/upload`, fd, true); toast("Written: " + r.written.join(" and ")); fileIn.value = ""; rename.value = ""; picked.textContent = ""; await after(); }
+    catch (e) { toast(e.message, true); }
+    upBtn.disabled = false; upBtn.textContent = "Upload";
+  };
+  upBtn.addEventListener("click", () => { if (!fileIn.files.length) return toast("Choose a file first", true); send(fileIn.files[0], rename.value.trim()); });
+  const sample = h("button", { class: "btn ghost", text: "Create a sample file", onclick: () => {
+    const now = new Date(); const name = `hello-vast-${now.toISOString().slice(0, 19).replace(/[:T]/g, "-")}.txt`;
+    send(new File([`Hello from k8s-manager.\nWritten at ${now.toString()}\nthrough ${who || "the demo pod"}.\n`], name, { type: "text/plain" }), name);
+  } });
+  return h("div", {}, drop, h("p", { class: "picked" }, picked),
+    h("div", { class: "row upl" }, rename, h("label", { class: "check", title: hasBucket ? "" : "This pod has no bucket" }, toBucket, "Also copy it to the S3 bucket"), upBtn, sample),
+    h("p", { class: "muted small", text: "Up to 20 MB. The file is written into the pod's /data, which is the VAST view; the copy to the bucket goes through S3 from inside the pod." }));
+}
+async function drawPodFiles(body) {
+  const s = S.km.sel;
+  const load = async () => {
+    body.replaceChildren(h("div", { class: "muted", text: "Reading the files through the pod…" }));
+    try {
+      const f = await api("GET", `/api/demo/${S.profile}/files`);
+      if (S.km.tab !== "files" || S.km.sel !== s) return;
+      if (!f.pod || f.pod.status !== "Running") { body.replaceChildren(h("div", { class: "notice info", text: "The demo pod is not running, so its files cannot be read." })); return; }
+      const t = demoFileTables(f, load);
+      const up = h("div", { class: "card upload-card" + (f.files.length ? " hidden" : "") }, h("h2", { text: "Upload a file" }), uploadBox(!!f.bucket, load, true));
+      body.replaceChildren(
+        h("div", { class: "row" }, h("span", { class: "small" }, `${f.files.length} file${f.files.length === 1 ? "" : "s"} on /data`,
+          f.bucket ? `, ${f.bucket.objects ? f.bucket.objects.length : 0} in the bucket` : "", f.df ? "  ·  " + f.df : ""),
+          h("span", { class: "grow" }), h("button", { class: "btn ghost small", text: "⟳ Refresh", onclick: load }),
+          h("button", { class: "btn small", text: "⬆ Upload", onclick: () => { up.classList.toggle("hidden"); } })),
+        up,
+        f.pod.name !== s.name ? h("div", { class: "notice info", text: `Read through the running demo pod ${f.pod.name}.` }) : null,
+        f.error ? h("div", { class: "notice bad", text: f.error }) : null,
+        h("h2", {}, h("span", { class: "badge csi", text: "CSI" }), "  On the VAST volume (/data)"),
+        f.mount ? h("p", { class: "mono small muted", text: f.mount }) : null, t.vol,
+        f.bucket ? h("h2", {}, h("span", { class: "badge cosi", text: "COSI" }), "  In the S3 bucket") : null,
+        f.bucket ? h("p", { class: "mono small muted", text: `${f.bucket.bucket || ""}  ·  ${f.bucket.endpoint || ""}` }) : null, t.bkt,
+        h("p", { class: "muted small", text: "Downloads go through the pod, up to 100 MB per file. Deleting removes the file from VAST, not only from this pod." }));
+    } catch (e) { body.replaceChildren(h("div", { class: "notice bad", text: e.message })); }
+  };
+  load();
+}
+// ---------- elbencho benchmark on the demo pod's VAST volume (Benchmark tab, demo pod only)
+const BENCH_DIR = "/data/elbencho";
+const sizeBytes = (v) => { const m = /^(\d+)([KMG])$/.exec(v); return m ? Number(m[1]) * { K: 1024, M: 1048576, G: 1073741824 }[m[2]] : 0; };
+function benchCmd(o, mode) {
+  return ["elbencho", ...(mode === "write" ? ["-w", "-d"] : ["-r"]), "-t", o.threads, "-n", "1", "-N", o.files, "-s", o.size, "-b", o.block,
+    ...(o.direct ? ["--direct"] : []), ...(o.lat ? ["--lat"] : []), "--nolive", BENCH_DIR].join(" ");
+}
+// elbencho prints rows such as "WRITE  Throughput MiB/s :  612  598" (first done, last done): keep the last column.
+function benchResults(lines) {
+  const out = {}; let phase = "";
+  for (const l of lines) {
+    const m = /^(\S*)\s+([^:]+?)\s*:\s*(.+)$/.exec(l);
+    if (!m) continue;
+    if (m[1] && /^[A-Z][A-Z/]+$/.test(m[1])) phase = m[1];
+    if (!phase || !["WRITE", "READ"].includes(phase)) continue;
+    const vals = m[3].trim().split(/\s+/); const last = vals[vals.length - 1];
+    (out[phase] = out[phase] || {})[m[2]] = last;
+  }
+  return out;
+}
+function benchCards(res) {
+  const pick = (r, re) => { const k = Object.keys(r).find((x) => re.test(x)); return k ? r[k] : null; };
+  return Object.entries(res).map(([phase, r]) => h("div", { class: "bench-res" }, h("div", { class: "bench-ph", text: phase }),
+    ...[["Throughput", pick(r, /MiB\/s|MB\/s/), "MiB/s"], ["IOPS", pick(r, /IOPS/), ""], ["Elapsed", pick(r, /Elapsed/), ""], ["Total", pick(r, /Total MiB/), "MiB"]]
+      .filter((x) => x[1] !== null).map(([t, v, u]) => h("div", { class: "bench-kpi" }, h("b", { text: v }), h("span", { text: `${t}${u ? " (" + u + ")" : ""}` })))));
+}
+async function followJob(id, onView, alive) {
+  let next = 0;
+  for (;;) {
+    const v = await api("GET", `/api/jobs/${id}?start=${next}`);
+    next = v.next; onView(v);
+    if (v.status !== "running" || !alive()) return v.status;
+    await new Promise((r) => setTimeout(r, 800));
+  }
+}
+function drawBench(body) {
+  const s = S.km.sel;
+  const pod = S.pods.find((x) => x.namespace === s.namespace && x.name === s.name) || { containers: s.containers };
+  const alive = () => S.km.tab === "bench" && S.km.sel === s && document.body.contains(body);
+  if (!pod.containers.includes("bench")) {
+    const add = h("button", { class: "btn", text: "Add elbencho to the demo pod" });
+    const log = h("pre", { class: "out hidden" });
+    add.onclick = async () => {
+      add.disabled = true; log.classList.remove("hidden"); log.textContent = "";
+      try {
+        const j = await api("POST", `/api/demo/${S.profile}/bench/install`);
+        const st = await followJob(j.id, (v) => { log.textContent += v.lines.map((l) => l + "\n").join(""); log.scrollTop = 1e9; }, () => true);
+        if (st !== "ok") { add.disabled = false; return toast("Adding elbencho " + st, true); }
+        toast("elbencho added: the demo pod was replaced");
+        await kmLoad(); const np = S.pods.find((x) => isDemoPod(x) && x.containers.includes("bench") && x.status === "Running");
+        if (np) openDrawer(np, "bench");
+      } catch (e) { add.disabled = false; toast(e.message, true); }
+    };
+    body.replaceChildren(h("div", { class: "notice info" }, "This demo pod was created before the benchmark existed, so it has no elbencho container."),
+      h("p", { text: "Adding it updates the Deployment: the pod is replaced by one with a third container, bench (breuner/elbencho:v3.4-1), which mounts the same VAST volume at /data. The files on /data and in the bucket stay on VAST. The first start pulls the image." }),
+      add, log);
+    return;
+  }
+  S.bench = S.bench || { threads: "4", files: "2", size: "64M", block: "1M", direct: true, lat: false };
+  const o = S.bench;
+  const sel = (k, opts, label) => h("label", { class: "bench-f" }, h("span", { text: label }),
+    h("select", { onchange: (e) => { o[k] = e.target.value; upd(); } }, ...opts.map((v) => h("option", { value: v, text: v, selected: String(o[k]) === v || null }))));
+  const chk = (k, label, title) => h("label", { class: "check", title }, h("input", { type: "checkbox", checked: o[k], onchange: (e) => { o[k] = e.target.checked; upd(); } }), label);
+  const total = h("div", { class: "small" }), cmdW = h("pre", { class: "out cmd" }), cmdR = h("pre", { class: "out cmd" });
+  const out = h("pre", { class: "out bench-out", text: "Output appears here while elbencho runs." });
+  const res = h("div", { class: "bench-cards" });
+  const btns = {
+    write: h("button", { class: "btn", text: "✍ Write", title: "Write the files with elbencho" }),
+    read: h("button", { class: "btn", text: "📖 Read", title: "Read the files a write run made, with the same settings" }),
+    both: h("button", { class: "btn ghost", text: "▶ Write, then read" }),
+    clean: h("button", { class: "btn ghost danger-text", text: "🧹 Delete benchmark files" }),
+    stop: h("button", { class: "btn danger hidden", text: "■ Stop" }),
+  };
+  function upd() {
+    const bytesAll = Number(o.threads) * Number(o.files) * sizeBytes(o.size);
+    total.replaceChildren(`${Number(o.threads) * Number(o.files)} files, ${bytes(bytesAll)} in total, in ${BENCH_DIR}. `,
+      h("span", { class: bytesAll > 900 * 1048576 ? "bad-text" : "muted", text: bytesAll > 900 * 1048576 ? "More than fits on the 1 GiB demo volume." : "The demo volume holds 1 GiB." }));
+    cmdW.textContent = "$ " + benchCmd(o, "write"); cmdR.textContent = "$ " + benchCmd(o, "read");
+    if (sizeBytes(o.block) > sizeBytes(o.size)) total.append(h("div", { class: "bad-text", text: "The block size is larger than the file size." }));
+  }
+  const busy = (on) => { Object.entries(btns).forEach(([k, b]) => { if (k === "stop") b.classList.toggle("hidden", !on); else b.disabled = on; }); };
+  const lines = [];
+  async function start(path, payload, label) {
+    busy(true);
+    try {
+      const j = await api("POST", path, payload);
+      S.benchJob = j.id; btns.stop.onclick = () => api("POST", `/api/jobs/${j.id}/cancel`).catch(() => {});
+      out.textContent = ""; lines.length = 0;
+      const st = await followJob(j.id, (v) => {
+        lines.push(...v.lines); out.textContent += v.lines.map((l) => l + "\n").join(""); out.scrollTop = 1e9;
+        res.replaceChildren(...benchCards(benchResults(lines)));
+      }, alive);
+      if (alive()) busy(false);
+      if (st !== "ok" && st !== "running") toast(`${label} ${st}`, true);
+      return st;
+    } catch (e) { busy(false); toast(e.message, true); return "failed"; }
+  }
+  const run = (mode) => start(`/api/demo/${S.profile}/bench`, { mode, ...o, threads: Number(o.threads), files: Number(o.files) }, "elbencho " + mode);
+  btns.write.onclick = () => run("write");
+  btns.read.onclick = () => run("read");
+  btns.both.onclick = async () => { const allRes = []; if (await run("write") !== "ok") return; allRes.push(...lines); if (await run("read") === "ok") { lines.unshift(...allRes); res.replaceChildren(...benchCards(benchResults(lines))); } };
+  btns.clean.onclick = () => {
+    const go2 = h("button", { class: "btn danger", text: "Delete", onclick: () => { closeModal(); start(`/api/demo/${S.profile}/bench/clean`, undefined, "Delete"); } });
+    modal(h("div", {}, h("h3", { text: "Delete the benchmark files" }), h("p", { text: `This deletes ${BENCH_DIR} on the VAST volume. Uploaded files are not touched.` }),
+      h("div", { class: "btns" }, h("button", { class: "btn ghost", text: "Cancel", onclick: closeModal }), go2)));
+  };
+  upd();
+  body.replaceChildren(
+    h("p", { class: "small", text: "elbencho writes and reads files on the demo pod's VAST volume (/data), from the pod's bench container. With the VAST NFS client, the traffic spreads over nconnect connections to every VIP." }),
+    h("div", { class: "bench-form" }, sel("threads", ["1", "2", "4", "8", "16"], "Threads"), sel("files", ["1", "2", "4", "8", "16"], "Files per thread"),
+      sel("size", ["4M", "16M", "32M", "64M", "128M", "256M"], "File size"), sel("block", ["4K", "64K", "256K", "1M", "4M"], "Block size"),
+      chk("direct", "Direct I/O", "--direct: bypass the page cache, so reads come from VAST and not from memory"), chk("lat", "Latency", "--lat: also show I/O latency")),
+    total, h("div", { class: "small muted", text: "Write" }), cmdW, h("div", { class: "small muted", text: "Read" }), cmdR,
+    h("div", { class: "row upl" }, btns.write, btns.read, btns.both, h("span", { class: "grow" }), btns.clean, btns.stop),
+    res, out,
+    h("p", { class: "muted small", text: "Runs one at a time, up to 30 minutes, and is recorded in the Log tab. Read uses the files of the last write: keep the same threads, files and size." }));
+  // re-attach to a run that is still going, for example after the tab was closed
+  if (S.benchJob) api("GET", `/api/jobs/${S.benchJob}?start=0`).then((v) => {
+    if (v.status !== "running" || !alive()) return;
+    busy(true); btns.stop.onclick = () => api("POST", `/api/jobs/${v.id}/cancel`).catch(() => {});
+    out.textContent = ""; lines.length = 0;
+    followJob(v.id, (w) => {
+      lines.push(...w.lines); out.textContent += w.lines.map((l) => l + "\n").join(""); out.scrollTop = 1e9;
+      res.replaceChildren(...benchCards(benchResults(lines)));
+    }, alive).then(() => { if (alive()) busy(false); }).catch(() => {});
+  }).catch(() => {});
 }
 function drawShell(body) {
   const s = S.km.sel;
@@ -1155,35 +1392,12 @@ function vFiles() {
 function drawFiles(box) {
   const f = S.files, pod = f.pod;
   if (!pod) { box.replaceChildren(h("div", { class: "notice info" }, "No demo pod yet. ", h("button", { class: "btn small", text: "Go to step 8", onclick: () => go("pods") }))); return; }
-  const fileIn = h("input", { type: "file" });
-  const rename = h("input", { type: "text", placeholder: "Name on VAST (optional)", spellcheck: "false" });
-  const toBucket = h("input", { type: "checkbox", checked: !!f.bucket });
-  const upBtn = h("button", { class: "btn", text: "Upload" });
-  const drop = h("div", { class: "drop" }, "Drop a file here, or choose one: ", fileIn);
-  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
-  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
-  drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); if (e.dataTransfer.files.length) { fileIn.files = e.dataTransfer.files; } });
-  const send = async (file, name) => {
-    const fd = new FormData(); fd.append("file", file, file.name); fd.append("to_bucket", toBucket.checked ? "true" : "false"); fd.append("rename", name || "");
-    upBtn.disabled = true; upBtn.textContent = "Uploading…";
-    try { const r = await api("POST", `/api/demo/${S.profile}/upload`, fd, true); toast("Written: " + r.written.join(" and ")); await S.filesLoad(); }
-    catch (e) { toast(e.message, true); }
-    upBtn.disabled = false; upBtn.textContent = "Upload";
-  };
-  upBtn.addEventListener("click", () => { if (!fileIn.files.length) return toast("Choose a file first", true); send(fileIn.files[0], rename.value.trim()); });
-  const sample = h("button", { class: "btn ghost", text: "Create a sample file", onclick: () => {
-    const now = new Date(); const name = `hello-vast-${now.toISOString().slice(0, 19).replace(/[:T]/g, "-")}.txt`;
-    send(new File([`Hello from k8s-manager.\nWritten at ${now.toString()}\nthrough pod ${pod.name} on ${pod.node}.\n`], name, { type: "text/plain" }), name);
-  } });
-  const fileTable = f.files.length ? simpleTable(["File on /data", "Size", "Modified"], f.files.sort((a, b) => b.mtime - a.mtime).map((x) =>
-    [h("span", { class: "mono", text: x.name }), bytes(x.size), new Date(x.mtime * 1000).toLocaleString()])) : h("div", { class: "empty", text: "No files yet" });
+  const tables = demoFileTables(f, () => S.filesLoad()), fileTable = tables.vol;
   let bucketBox = null;
   if (f.bucket) {
     bucketBox = h("div", { class: "card" }, h("h2", {}, h("span", { class: "badge cosi", text: "COSI" }), "  In the S3 bucket"),
       h("p", { class: "mono small muted", text: `${f.bucket.bucket || ""}  ·  ${f.bucket.endpoint || ""}` }),
-      f.bucket.error ? h("div", { class: "notice bad", text: f.bucket.error }) :
-        f.bucket.objects.length ? simpleTable(["Object", "Size", "Modified"], f.bucket.objects.map((o) => [h("span", { class: "mono", text: o.name }), bytes(o.size), o.modified ? new Date(o.modified).toLocaleString() : ""]))
-          : h("div", { class: "empty", text: "No objects yet" }));
+      tables.bkt);
   }
   const persist = S.persist;
   const persistBox = persist ? h("div", { class: "card" }, h("h2", { text: "Persistence check" }),
@@ -1203,9 +1417,7 @@ function drawFiles(box) {
       f.error ? h("div", { class: "notice bad", text: f.error }) : null),
     persistBox,
     h("div", { class: "grid2" }, h("div", { class: "card" }, h("h2", {}, h("span", { class: "badge csi", text: "CSI" }), "  On the VAST volume (/data)"), fileTable), bucketBox),
-    h("div", { class: "card" }, h("h2", { text: "Upload a file" }), drop, h("p"),
-      h("div", { class: "row" }, rename, h("label", { class: "check" }, toBucket, "Also copy it to the S3 bucket"), upBtn, sample),
-      h("p", { class: "muted small", text: "Up to 20 MB. The file is written into the pod's /data, which is the VAST view; the copy to the bucket goes through S3 from inside the pod." })));
+    h("div", { class: "card" }, h("h2", { text: "Upload a file" }), uploadBox(!!f.bucket, () => S.filesLoad(), false, `pod ${pod.name} on ${pod.node}`)));
 }
 async function persistTest() {
   const f = S.files;
@@ -1466,6 +1678,160 @@ function archDiagram() {
   pills.forEach((y, i) => v.append(svg("rect", { x: 968, y, width: 190, height: 26, rx: 5, class: "pill" }), svg("text", { x: 1063, y: y + 17, class: "l", "text-anchor": "middle" }, `VIP ${i + 1}`)));
   return g;
 }
+// ---------- Data flow: Kubernetes to VAST views, drawn like VAST's Data Flow page (columns joined by curves).
+// Each flow is a chain of node ids, left to right. Hovering a node or picking a scenario isolates the flows through it.
+const FLOW_TYPES = { api: ["Kubernetes API (control)", "#7aa2ff"], vms: ["VMS REST API", "#e57a8a"], kmm: ["VAST NFS client (KMM)", "#e0b25a"],
+  nfs: ["NFS data (multipath)", "#9ccc65"], s3: ["S3 data", "#b39ddb"] };
+const FLOW_SCENES = [
+  { k: "", t: "Everything", p: "How Kubernetes reaches VAST views: the tools on the left, the cluster in the middle, VAST on the right. Hover any box to isolate its flows." },
+  { k: "drv", t: "1. Install drivers", p: "Helm (vast.sh) sends the VAST CSI and COSI charts to the API server. Their controllers run in the vast-csi and vast-cosi namespaces, and a CSI node pod runs on every worker." },
+  { k: "kmm", t: "2. VAST NFS client", p: "kmm.sh adds cert-manager and the KMM operator. The Module vastnfs in vast-kmm makes KMM build the client for the workers' kernel, push it to the registry on :30500, and load it on each worker." },
+  { k: "vol", t: "3. Volume → NFS view", p: "kubectl creates the PVC demo-data in k8sm-demo. The VAST CSI controller sees it and asks VMS for an NFS view with a quota under the CSI path." },
+  { k: "bkt", t: "4. Bucket → S3 view", p: "kubectl creates the BucketClaim demo-bucket. The VAST COSI driver asks VMS for an S3 bucket view and a user, and the keys come back as a Secret." },
+  { k: "data", t: "5. Pod data path", p: "The scheduler puts the pod vast-demo on a worker. The kubelet and the CSI node pod mount the view: NFS goes from the worker to every VIP of the pool (nconnect + remoteports), S3 goes to the VIPs as well. Data never passes through the control plane." },
+  { k: "app", t: "6. k8s-manager", p: "This app reads the cluster through the API server (kube.py), and asks VMS read-only which view and quota belong to each claim (vastapi.py, step 9)." },
+];
+function ipList(spec) { // remoteports value "a-b~c" to a list of IPs
+  const num = (ip) => ip.split(".").reduce((s, x) => s * 256 + Number(x), 0), str = (v) => [3, 2, 1, 0].map((k) => Math.floor(v / 256 ** k) % 256).join(".");
+  const out = [];
+  for (const part of String(spec || "").split("~")) {
+    const [a, b] = part.split("-");
+    if (!/^\d+\.\d+\.\d+\.\d+$/.test(a || "")) continue;
+    for (let v = num(a), e = b ? num(b) : num(a); v <= e && out.length < 256; v++) out.push(str(v));
+  }
+  return out;
+}
+function flowModel(st) {
+  const ns = new Set(st.namespaces || []), has = (x) => (st.api ? ns.has(x) : null);
+  const wk = workersOf(st).length ? workersOf(st) : [S.prof?.worker_1 || "worker-1", S.prof?.worker_2 || "worker-2"].map((name) => ({ name }));
+  const rp = (st.nfs_mount_options || []).find((o) => o.startsWith("remoteports="));
+  const vips = ipList(rp && rp.slice(12)), shownV = vips.length ? vips.slice(0, 6) : ["VIP 1", "VIP 2", "VIP 3", "VIP 4"];
+  const pvc = (st.vast_pvcs || []).length, bkt = (st.buckets || []).length;
+  const n = (id, t, s, ok = null) => ({ id, t, s, ok });
+  const W = wk.map((w, i) => "w" + i), V = shownV.map((_, i) => "v" + i);
+  const cols = [
+    { t: "Users & tools", n: [n("kubectl", "kubectl", "admin · kubeconfig"), n("helm", "Helm", "vast.sh: CSI + COSI charts"), n("k8sm", "k8s-manager", "this app · scripts over SSH")] },
+    { t: "Control plane", n: [n("api", "kube-apiserver :6443", "etcd · scheduler · controllers", st.api ? true : null)] },
+    { t: "Namespaces", n: [n("ns-demo", "k8sm-demo", "the demo app", has("k8sm-demo")), n("ns-csi", "vast-csi", "CSI driver", has("vast-csi")),
+      n("ns-cosi", "vast-cosi", "COSI driver", has("vast-cosi")), n("ns-kmm", "vast-kmm", "Module + registry", has("vast-kmm")),
+      n("ns-kmmop", "kmm-operator-system", "KMM operator", has("kmm-operator-system")), n("ns-cm", "cert-manager", "certificates", has("cert-manager"))] },
+    { t: "Objects", n: [n("pvc", "PVC demo-data", "storage class vast-nfs", st.api ? (st.vast_pvcs || []).includes("k8sm-demo/" + "demo-data") : null),
+      n("bc", "BucketClaim demo-bucket", "bucket class vast-s3", st.api ? (st.bucket_claims || []).includes("k8sm-demo/demo-bucket") : null),
+      n("pod", "Pod vast-demo", "/data NFS · /cosi S3 keys", st.api ? !!st.demo_exists : null), n("module", "Module vastnfs", "one build per kernel", st.api ? !!st.kmm_installed : null)] },
+    { t: "Drivers & operators", n: [n("csi", "VAST CSI controller", "creates view + quota", st.api ? !!st.csi_installed : null),
+      n("cosi", "VAST COSI driver", "creates bucket + user", st.api ? !!st.cosi_installed : null), n("kmmop", "KMM operator", "builds + loads modules", has("kmm-operator-system")),
+      n("cm", "cert-manager", "webhook TLS for KMM", has("cert-manager")), n("reg", "registry :30500", "VAST NFS image", st.api ? !!st.kmm_installed : null)] },
+    { t: "Worker nodes", n: wk.map((w, i) => n(W[i], w.name, "kubelet · CSI · " + (w.vastnfs ? "VAST NFS" : "in-tree NFS"), w.status ? w.status === "Ready" : null)) },
+    { t: "VAST cluster", count: 1 + (vips.length || shownV.length), n: [n("vms", "VMS :443", "REST API · Tenant Admin"),
+      ...shownV.map((ip, i) => n(V[i], ip, i === shownV.length - 1 && vips.length > shownV.length ? `VIP pool · +${vips.length - shownV.length} more` : "VIP pool"))] },
+    { t: "Views", n: [n("vnfs", "NFS view + quota", st.api ? `${pvc} volume${pvc === 1 ? "" : "s"} · CSI path` : "one per volume claim", st.api ? pvc > 0 : null),
+      n("vs3", "S3 bucket view", st.api ? `${bkt} bucket${bkt === 1 ? "" : "s"} · COSI path` : "one per bucket claim", st.api ? bkt > 0 : null)] },
+  ];
+  // A flow is one chain; "@type" in it changes the colour of the links after it.
+  const F = [];
+  const f = (k, sc, ...p) => F.push({ k, sc, p });
+  f("api", "vol", "kubectl", "api", "ns-demo", "pvc", "csi", "@vms", "vms", "vnfs");
+  f("api", "bkt", "kubectl", "api", "ns-demo", "bc", "cosi", "@vms", "vms", "vs3");
+  f("api", "drv", "helm", "api", "ns-csi", "csi"); f("api", "drv", "helm", "api", "ns-cosi", "cosi");
+  W.forEach((w) => f("api", "drv", "helm", "api", "ns-csi", w));
+  f("kmm", "kmm", "k8sm", "api", "ns-cm", "cm"); f("kmm", "kmm", "k8sm", "api", "ns-kmmop", "kmmop");
+  W.forEach((w) => { f("kmm", "kmm", "k8sm", "api", "ns-kmm", "module", "kmmop", w); f("kmm", "kmm", "k8sm", "api", "ns-kmm", "module", "reg", w); });
+  W.forEach((w) => V.forEach((v) => { f("api", "data", "kubectl", "api", "ns-demo", "pod", "@nfs", w, v, "vnfs"); f("api", "data", "kubectl", "api", "ns-demo", "pod", "@nfs", w, v, "@s3", "vs3"); }));
+  f("api", "app", "k8sm", "api"); f("vms", "app", "k8sm", "vms", "vnfs"); f("vms", "app", "k8sm", "vms", "vs3");
+  return { cols, F };
+}
+function flowDiagram(st) {
+  const { cols, F } = flowModel(st);
+  const NW = 156, NH = 44, GAP = 12, W = 1480, top = 58, X = (i) => 14 + i * ((W - 28 - NW) / (cols.length - 1));
+  const maxN = Math.max(...cols.map((c) => c.n.length)), H = top + maxN * (NH + GAP) + 6;
+  const pos = {};
+  cols.forEach((c, i) => {
+    const y0 = top + ((maxN - c.n.length) * (NH + GAP)) / 2;
+    c.n.forEach((nd, j) => { pos[nd.id] = { x: X(i), y: y0 + j * (NH + GAP), nd }; });
+  });
+  const g = svg("svg", { viewBox: `0 0 ${W} ${H}`, class: "flow-svg", role: "img", "aria-label": "Data flow from Kubernetes to VAST views" });
+  cols.forEach((c, i) => g.append(svg("text", { x: X(i) + NW / 2, y: 22, class: "fh", "text-anchor": "middle" }, `${c.t} (${c.count || c.n.length})`)));
+  g.append(svg("line", { x1: 8, x2: W - 8, y1: 38, y2: 38, class: "fsep" }));
+  // one path per pair of nodes, shared by every flow that passes there
+  const edges = new Map();
+  F.forEach((fl, fi) => {
+    let k = fl.k, prev = null;
+    fl.ids = [];
+    for (const x of fl.p) {
+      if (x[0] === "@") { k = x.slice(1); continue; }
+      fl.ids.push(x);
+      if (prev) {
+        const key = prev + ">" + x;
+        if (!edges.has(key)) edges.set(key, { a: prev, b: x, k, flows: new Set() });
+        edges.get(key).flows.add(fi);
+      }
+      prev = x;
+    }
+  });
+  const eg = svg("g", {}), ng = svg("g", {});
+  for (const [key, e] of edges) {
+    const a = pos[e.a], b = pos[e.b]; if (!a || !b) continue;
+    const x1 = a.x + NW, y1 = a.y + NH / 2, x2 = b.x, y2 = b.y + NH / 2, mx = (x1 + x2) / 2;
+    eg.append(svg("path", { d: `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`, class: "fe", stroke: FLOW_TYPES[e.k][1], "data-key": key }));
+  }
+  const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+  for (const { x, y, nd } of Object.values(pos)) {
+    const ng1 = svg("g", { class: "fn" + (nd.ok === false ? " off" : ""), "data-id": nd.id, tabindex: "0" },
+      svg("title", {}, `${nd.t}: ${nd.s}${nd.ok === false ? " (not there yet)" : nd.ok ? " (present)" : ""}`),
+      svg("rect", { x, y, width: NW, height: NH, rx: 4, class: "fbox" }),
+      svg("text", { x: x + 9, y: y + 16, class: "ft" }, cut(nd.t, 23)),
+      svg("text", { x: x + 9, y: y + 30, class: "fs" }, cut(nd.s, 28)),
+      svg("rect", { x: x + 9, y: y + 36, width: NW - 18, height: 3, rx: 1.5, class: "fbar" }));
+    if (nd.ok !== false) ng1.append(svg("rect", { x: x + 9, y: y + 36, width: nd.ok ? NW - 18 : (NW - 18) * 0.35, height: 3, rx: 1.5, class: nd.ok ? "fbar ok" : "fbar on" }));
+    ng.append(ng1);
+  }
+  g.append(eg, ng);
+  // isolate: the flows through a node, or the flows of a scenario
+  g.isolate = (flowIdx, nodeId) => {
+    g.classList.toggle("iso", !!flowIdx);
+    const on = new Set();
+    for (const p of eg.children) {
+      const e = edges.get(p.dataset.key), hit = !!flowIdx && [...e.flows].some((i) => flowIdx.has(i));
+      p.classList.toggle("on", hit); if (hit) { on.add(e.a); on.add(e.b); }
+    }
+    for (const nd of ng.children) nd.classList.toggle("on", on.has(nd.dataset.id) || nd.dataset.id === nodeId);
+  };
+  g.flowsOf = (id) => new Set(F.flatMap((fl, i) => (fl.ids.includes(id) ? [i] : [])));
+  g.flowsIn = (sc) => (sc ? new Set(F.flatMap((fl, i) => (fl.sc === sc ? [i] : []))) : null);
+  return g;
+}
+function flowCard() {
+  S.flow = S.flow || { sc: "", pin: "" };
+  const card = h("div", { class: "card flow-card" }), wrap = h("div", { class: "flow-wrap" });
+  const cap = h("p", { class: "flow-cap" }), clear = h("button", { class: "fbtn", text: "⟲ Clear isolation" });
+  const scenes = h("div", { class: "flow-scenes" });
+  let g;
+  const apply = () => {
+    const sc = FLOW_SCENES.find((x) => x.k === S.flow.sc) || FLOW_SCENES[0];
+    if (S.flow.pin) { g.isolate(g.flowsOf(S.flow.pin), S.flow.pin); cap.textContent = `Isolated: the flows through ${g.querySelector(`[data-id="${S.flow.pin}"] .ft`)?.textContent || S.flow.pin}. Click it again, or Clear isolation, to see everything.`; }
+    else { g.isolate(g.flowsIn(sc.k), ""); cap.textContent = sc.p; }
+    [...scenes.children].forEach((b) => b.classList.toggle("cur", b.dataset.k === S.flow.sc && !S.flow.pin));
+    clear.disabled = !S.flow.pin && !S.flow.sc;
+  };
+  const draw = () => {
+    g = flowDiagram(S.state || {});
+    g.addEventListener("mouseover", (e) => { const nd = e.target.closest(".fn"); if (nd && !S.flow.pin) g.isolate(g.flowsOf(nd.dataset.id), nd.dataset.id); });
+    g.addEventListener("mouseleave", apply);
+    g.addEventListener("click", (e) => { const nd = e.target.closest(".fn"); if (!nd) return; S.flow.pin = S.flow.pin === nd.dataset.id ? "" : nd.dataset.id; apply(); });
+    g.addEventListener("keydown", (e) => { const nd = e.target.closest(".fn"); if (nd && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); e.stopPropagation(); nd.dispatchEvent(new MouseEvent("click", { bubbles: true })); } });
+    wrap.replaceChildren(g); apply();
+  };
+  FLOW_SCENES.forEach((x) => scenes.append(h("button", { class: "fbtn", text: x.t, "data-k": x.k, onclick: () => { S.flow.sc = x.k; S.flow.pin = ""; apply(); } })));
+  clear.onclick = () => { S.flow.sc = ""; S.flow.pin = ""; apply(); };
+  const legend = h("div", { class: "flow-legend" }, ...Object.entries(FLOW_TYPES).map(([k, [t]]) => h("span", {}, h("i", { class: "t-" + k }), t)),
+    h("span", {}, h("i", { class: "okbar" }), "present"), h("span", {}, h("i", { class: "offbar" }), "not there yet"));
+  const full = h("button", { class: "fbtn", text: "⛶ Full screen", onclick: () => document.fullscreenElement ? document.exitFullscreen() : card.requestFullscreen().catch(() => toast("Full screen is not allowed here", true)) });
+  card.append(h("div", { class: "flow-top" }, h("h2", { text: "Data flow: Kubernetes to VAST views" }),
+    h("button", { class: "fbtn", text: "↻ Refresh", title: "Redraw with the latest cluster state", onclick: draw }), h("span", { class: "grow" }), clear, full),
+    scenes, wrap, cap, legend);
+  draw();
+  return card;
+}
 function vArch() {
   S.arch = S.arch || { i: 0, play: false };
   const diagram = archDiagram();
@@ -1504,7 +1870,7 @@ function vArch() {
     h("div", { class: "row arch-controls" }, prev, next, play, dots, h("span", { class: "grow" }), goBtn, full)));
   show(S.arch.i); tick();
   return page("Architecture", "How k8s-manager is built, and what it drives: the parts on your computer, the RKE2 cluster on three VMs, and the VAST cluster.",
-    "the whole demo in one picture, presented one part at a time.", stage,
+    "how Kubernetes reaches the VAST views, then the whole demo in one picture, presented one part at a time.", flowCard(), stage,
     h("p", { class: "muted small", text: "Keys: → or Space for next, ← for previous, Home for the first step, F for full screen. A presenter clicker works too." }));
 }
 // Keys for the architecture presentation, also in full screen.

@@ -254,6 +254,48 @@ def _exec(c, ns, pod, container, cmd, stdin_text, timeout):
     return (rc if rc is not None else -1), "".join(out), "".join(err)
 
 
+def exec_stream(p, ns, pod, container, cmd, on_line, timeout=600, stop=None):
+    """Runs a command in a container and calls on_line(text) for each line of output as it comes.
+    stop() is checked every second; when it returns True the stream is closed. Returns the exit code."""
+    path = profiles.kubeconfig(p)
+    if not path.is_file():
+        raise KubeError("No kubeconfig for this profile yet")
+    own = config.new_client_from_config(config_file=str(path))
+    buf = {"out": "", "err": ""}
+
+    def feed(k, text):
+        buf[k] += text
+        *lines, buf[k] = buf[k].split("\n")
+        for line in lines:
+            on_line(line)
+    try:
+        ws = stream(client.CoreV1Api(own).connect_get_namespaced_pod_exec, pod, ns, container=container, command=cmd,
+                    stderr=True, stdin=False, stdout=True, tty=False, _preload_content=False)
+        try:
+            end = time.time() + timeout
+            while ws.is_open():
+                ws.update(timeout=1)
+                if ws.peek_stdout():
+                    feed("out", ws.read_stdout())
+                if ws.peek_stderr():
+                    feed("err", ws.read_stderr())
+                if stop and stop():
+                    return -2
+                if time.time() > end:
+                    raise KubeError(f"command did not finish within {timeout} s")
+            for k in ("out", "err"):
+                if buf[k]:
+                    on_line(buf[k])
+            return ws.returncode if ws.returncode is not None else -1
+        finally:
+            ws.close()
+    except ApiException as e:
+        m = re.search(r'"message":"((?:[^"\\]|\\.)*)"', str(e))
+        raise KubeError(m.group(1) if m else (e.reason or str(e))[:300]) from None
+    finally:
+        own.close()
+
+
 def write_file(p, ns, pod, container, path, data: bytes):
     """Writes data to path in the container without relying on stdin being closed."""
     b64 = base64.b64encode(data).decode()

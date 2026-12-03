@@ -913,7 +913,7 @@ kubectl rollout restart -n vast-cosi deploy/cosi-vast-provisioner
 | BucketClaim `demo-bucket` | A bucket from `vast-s3` |
 | BucketAccess `demo-bucket-access` | S3 keys for it, in secret `demo-bucket-creds` |
 | ConfigMap `demo-tools` | A small S3 helper that reads the keys from that secret |
-| Deployment `vast-demo` | One pod: `shell` (busybox) with the volume at `/data`, and `s3` (AWS CLI) for the bucket. Both see the keys at `/cosi` |
+| Deployment `vast-demo` | One pod: `shell` (busybox) with the volume at `/data`, `s3` (AWS CLI) for the bucket, both with the keys at `/cosi`, and `bench` (elbencho) with the volume at `/data` |
 
 The S3 commands run inside the pod because the VAST S3 VIPs are often reachable from the cluster only.
 
@@ -1008,6 +1008,11 @@ spec:
             - {name: data, mountPath: /data}
             - {name: cosi, mountPath: /cosi, readOnly: true}
             - {name: tools, mountPath: /opt/k8sm, readOnly: true}
+        - name: bench
+          image: breuner/elbencho:v3.4-1
+          command: ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 3600 & wait; done"]
+          volumeMounts:
+            - {name: data, mountPath: /data}
       volumes:
         - name: data
           persistentVolumeClaim: {claimName: demo-data}
@@ -1017,6 +1022,17 @@ spec:
           configMap: {name: demo-tools, defaultMode: 0555}
 EOF
 kubectl apply -f vast-demo.yaml
+```
+
+To measure the volume, run elbencho in the `bench` container. Write, then read with the same settings, then
+delete the files. 4 threads × 2 files × 64 MiB = 512 MiB, which fits the 1 GiB demo volume:
+
+```bash
+P=$(kubectl -n k8sm-demo get pod -l app=vast-demo -o name | head -1)
+kubectl -n k8sm-demo exec $P -c bench -- mkdir -p /data/elbencho      # elbencho needs the folder to exist
+kubectl -n k8sm-demo exec $P -c bench -- elbencho -w -d -t 4 -n 1 -N 2 -s 64M -b 1M --direct --nolive /data/elbencho
+kubectl -n k8sm-demo exec $P -c bench -- elbencho -r -t 4 -n 1 -N 2 -s 64M -b 1M --direct --nolive /data/elbencho
+kubectl -n k8sm-demo exec $P -c shell -- rm -rf /data/elbencho
 ```
 
 `--no-verify-ssl` is there because the S3 VIP's certificate is often not issued for the VIP address. Remove
@@ -1236,11 +1252,35 @@ d=/var/lib/kubelet/plugins/csi.vastdata.com
 
 ### 13.4 Remove the VAST NFS client (only after 8.5)
 
-**[computer]** Only when no pod uses an NFS volume on the workers (13.2). First free the modules on
-**[workers]**, as in 8.5 (stop the services, unmount `rpc_pipefs`), then:
+**[computer]** Only when no pod uses an NFS volume on the workers (13.2).
+
+Do not rely on KMM to unload the client. KMM unloads with `modprobe -r sunrpc rpcrdma compat_nfs_ssc …`, with
+sunrpc first. That always fails with "Module sunrpc is in use", because the other NFS modules still hold it. The
+`kmm-worker-…` pods then crash-loop, and `kubectl delete module` waits forever on the Module's finalizer. So
+unload the modules yourself first, then clear KMM's record of them.
+
+**[workers]**, each: free the modules as in 8.5 (stop the services, unmount `rpc_pipefs`), then unload the
+VAST modules. Holders go first and sunrpc goes last:
 
 ```bash
-kubectl -n vast-kmm delete module vastnfs --wait=true --timeout=300s     # KMM unloads it on both workers
+drop(){ [ -d /sys/module/$1 ] || return 0; for h in $(ls /sys/module/$1/holders); do drop $h || return 1; done; rmmod $1 && echo "unloaded $1"; }
+drop sunrpc
+for m in nfs_acl compat_nfs_ssc nfs_ssc; do [ -d /sys/module/$m ] && rmmod $m; done
+cat /sys/module/sunrpc/parameters/nfs_bundle_version 2>/dev/null || echo "VAST NFS unloaded"
+```
+
+**[computer]** Delete the Module. When `spec` of each node's NodeModulesConfig no longer lists vastnfs, remove
+the vastnfs entry from its `status`. Use the entry's index: 0 when it is the only module.
+
+```bash
+kubectl -n vast-kmm delete module vastnfs --wait=false
+kubectl get nmc worker-1 -o jsonpath='{.spec.modules[*].name} | {.status.modules[*].name}{"\n"}'   # " | vastnfs"
+for n in worker-1 worker-2; do
+  kubectl patch nmc $n --subresource=status --type=json \
+    -p '[{"op":"test","path":"/status/modules/0/name","value":"vastnfs"},{"op":"remove","path":"/status/modules/0"}]'
+done
+kubectl -n vast-kmm delete pod kmm-worker-worker-1-vastnfs kmm-worker-worker-2-vastnfs --ignore-not-found
+kubectl -n vast-kmm wait --for=delete module/vastnfs --timeout=180s
 kubectl get nodes -L kmm.node.kubernetes.io/vast-kmm.vastnfs.ready       # the label is gone
 kubectl label node worker-1 worker-2 vast-demo/vastnfs-
 kubectl delete namespace vast-kmm
@@ -1395,6 +1435,7 @@ Network and module differences are in memory and clear on reboot.
 | 8.5: `x509: certificate signed by unknown authority` from `webhook.cert-manager.io` | cert-manager's webhook was not ready yet | Run the wait loop of 8.5.2, then 8.5.3 again |
 | 8.5: build log says `this script requires a Python interpreter` | An older Dockerfile without `ENV PATH`: kaniko does not export `PATH` | Use this project's `vastnfs/dockerfile.yaml`, apply it again, delete the failed build pod (8.5.8) |
 | 8.5: no new build after a fix | KMM keeps the failed build pod | `kubectl -n vast-kmm delete pod --field-selector=status.phase=Failed` |
+| 13.4: `kmm-worker-…` pods in CrashLoopBackOff, "Module sunrpc is in use"; `delete module` times out | KMM unloads with `modprobe -r sunrpc …` (sunrpc first), which cannot work | Unload the modules on the workers and clear the NodeModulesConfig status as in 13.4, or run `kmm.sh revert` again |
 | 8.5: worker or pull pod in `ImagePullBackOff` | containerd does not use plain HTTP for the registry | Check `registries.yaml` on that worker and restart `rke2-agent` (8.5.5) |
 | 8.5: worker pod fails, `could not remove in-tree modules` | NFS mounts, services or `rpc_pipefs` hold `sunrpc` | 8.5.7 on that worker |
 | `kubectl delete pvc` hangs | A pod still uses it | Delete the pod or Deployment first (13.2 order) |
@@ -1426,7 +1467,7 @@ cause, and apply `vast-demo.yaml` again.
 | Helm | v3.22.1 |
 | VAST CSI and COSI charts | 2.7.4 |
 | COSI CRDs and controller | v0.2.2 (`objectstorage.k8s.io/v1alpha1`) |
-| Demo images | `busybox:1.36`, `amazon/aws-cli:2.43.1` |
+| Demo images | `busybox:1.36`, `amazon/aws-cli:2.43.1`, `breuner/elbencho:v3.4-1` |
 | VAST NFS client (8.5, optional) | 4.5.10.hf2, from VAST's KMM package @ `ff40714` |
 | KMM / cert-manager | v2.7.0 (images `v20260812-v2.7.0`, kaniko `v1.24.0`) / v1.21.3 |
 | Build and registry images | `rockylinux/rockylinux:9.9`, `9.9-minimal`, `registry:3.1.2` |

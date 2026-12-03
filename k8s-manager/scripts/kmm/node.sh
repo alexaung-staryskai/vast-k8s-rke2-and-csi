@@ -8,6 +8,7 @@
 #   unmirror           worker: remove that again, then restart rke2-agent
 #   unhold             stop NFS helper services and unmount rpc_pipefs, so the NFS modules can be swapped
 #   intree             after unhold: unload the in-tree NFS modules except sunrpc and rpcrdma, which KMM removes
+#   unload             after unhold: unload the VAST NFS modules, holders first and sunrpc last
 #   rehold             start the services that unhold stopped
 #   cleanup            remove /var/lib/vast-kmm
 set -uo pipefail
@@ -74,6 +75,17 @@ intree)
   r=$(cat /sys/module/sunrpc/refcnt 2>/dev/null || echo ?)
   [ "$r" = 1 ] && ok "in-tree sunrpc is held only by rpcrdma: KMM can replace them" ||
     { [ "$r" = 0 ] && ok "in-tree sunrpc is free" || no "in-tree sunrpc is still in use ($r references; holders: $(ls /sys/module/sunrpc/holders | xargs))"; }
+  exit $bad;;
+unload)
+  # KMM's own unload runs 'modprobe -r sunrpc rpcrdma ...' with sunrpc first, which fails while the others hold it.
+  [ -n "$(vastver)" ] || { ok "VAST NFS is not loaded"; exit 0; }
+  m=$(nfsmounts); [ -z "$m" ] || { no "NFS mounts in use: $(echo "$m" | head -3 | xargs). Delete the pods that use VAST volumes first"; exit 1; }
+  drop(){ local x=$1 y; [ -d /sys/module/$x ] || return 0
+    for y in $(ls /sys/module/$x/holders 2>/dev/null); do drop "$y" || return 1; done
+    rmmod "$x" && ok "unloaded $x" || { no "cannot unload $x (in use: refcnt $(cat /sys/module/$x/refcnt 2>/dev/null))"; return 1; }; }
+  drop sunrpc
+  for x in $NFSMODS; do if [ -d /sys/module/$x ]; then rmmod $x && ok "unloaded $x" || wa "could not unload $x"; fi; done
+  [ -z "$(vastver)" ] && ok "VAST NFS unloaded" || no "VAST NFS is still loaded"
   exit $bad;;
 rehold)
   [ -f $ST/stopped ] || { ok "nothing to restart"; exit 0; }

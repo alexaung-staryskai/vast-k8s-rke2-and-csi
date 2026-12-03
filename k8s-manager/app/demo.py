@@ -14,6 +14,9 @@ CREDS = "demo-bucket-creds"
 TOOLS = "demo-tools"
 SHELL_IMAGE = "busybox:1.36"
 S3_IMAGE = "amazon/aws-cli:2.43.1"
+BENCH_IMAGE = "breuner/elbencho:v3.4-1"
+BENCH = "bench"
+BENCH_DIR = "/data/elbencho"
 LABEL = {"app.kubernetes.io/managed-by": "k8s-manager", "app.kubernetes.io/part-of": "vast-demo"}
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 IDLE = ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 3600 & wait; done"]
@@ -33,7 +36,12 @@ case "$1" in
   ls)   $A s3api list-objects-v2 --bucket "$B" --output json;;
   put)  $A s3 cp "/data/$2" "s3://$B/$2" --only-show-errors;;
   rmall) $A s3 rm "s3://$B/" --recursive;;
-  *)    echo "usage: s3.sh info|ls|put NAME|rmall" >&2; exit 2;;
+  get)  t=$(mktemp) && $A s3 cp "s3://$B/$2" "$t" --only-show-errors || { rm -f "$t"; exit 1; }
+        [ "$(wc -c < "$t")" -le "$3" ] || { rm -f "$t"; echo "the object is larger than $3 bytes" >&2; exit 4; }
+        base64 "$t"; r=$?; rm -f "$t"; exit $r;;
+  rm)   $A s3api head-object --bucket "$B" --key "$2" >/dev/null 2>&1 || { echo "no object $2 in the bucket" >&2; exit 3; }
+        $A s3 rm "s3://$B/$2" --only-show-errors;;
+  *)    echo "usage: s3.sh info|ls|put NAME|rmall|get NAME MAX|rm NAME" >&2; exit 2;;
 esac
 """
 
@@ -53,6 +61,7 @@ def manifests(ns, with_cosi, scheme):
     volumes = [{"name": "data", "persistentVolumeClaim": {"claimName": PVC}}]
     containers = [{"name": "shell", "image": SHELL_IMAGE, "command": IDLE, "volumeMounts": shell_mounts,
                    "resources": {"requests": {"cpu": "10m", "memory": "16Mi"}}}]
+    containers.append(bench_container())
     if with_cosi:
         shell_mounts.append({"name": "cosi", "mountPath": "/cosi", "readOnly": True})
         volumes += [{"name": "cosi", "secret": {"secretName": CREDS}},
@@ -87,6 +96,12 @@ def manifests(ns, with_cosi, scheme):
                             "credentialsSecretName": CREDS}},
         "deployment": deploy,
     }
+
+
+def bench_container():
+    """elbencho, the storage benchmark, idle until a run is started from the pod's Benchmark tab."""
+    return {"name": BENCH, "image": BENCH_IMAGE, "command": IDLE, "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+            "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}}}
 
 
 async def _wait(job, what, check, timeout, every=3):
@@ -210,7 +225,7 @@ def files(p, ns):
     if not pod or pod["status"] != "Running":
         return {"pod": pod, "files": [], "mount": "", "df": "", "bucket": None}
     script = ("cd /data && for f in * .[!.]*; do [ -f \"$f\" ] && stat -c '%n|%s|%Y' \"$f\"; done; "
-              "echo '#mount'; grep ' /data ' /proc/mounts; echo '#df'; df -h /data | tail -1")
+              "echo '#mount'; grep ' /data ' /proc/mounts; echo '#df'; df -Ph /data | tail -1")
     rc, out, err = kube.exec_(p, ns, pod["name"], "shell", ["sh", "-c", script], timeout=30)
     part = "files"
     res = {"pod": pod, "files": [], "mount": "", "df": "", "bucket": None, "error": err.strip() if rc else ""}
@@ -271,6 +286,190 @@ def upload(p, ns, name, data: bytes, to_bucket: bool):
             raise RuntimeError("written to the volume, but the S3 upload failed: " + (_clean_err(err) or out))
         done.append(f"s3://…/{name} in the COSI bucket")
     return {"pod": pod["name"], "written": done}
+
+
+# ---------- one uploaded file: download or delete (pod drawer, step 10)
+
+MAX_DOWNLOAD = 100 * 1024 * 1024
+
+
+def _check_name(name):
+    """Any single file name in /data or key at the top of the bucket: no path, passed as an argument, never in a script."""
+    if not name or len(name) > 255 or "/" in name or "\0" in name or name in (".", ".."):
+        raise ValueError("not a file name")
+
+
+def _s3(p, ns, pod, *args, timeout=120):
+    # Runs this version of the S3 helper inline, so pods made before 'get' and 'rm' existed can use them too.
+    sh = S3_SH.replace("__SCHEME__", kube_scheme(p))
+    return kube.exec_(p, ns, pod, "s3", ["sh", "-c", sh, "s3.sh", *args], timeout=timeout)
+
+
+def kube_scheme(p):
+    from . import profiles
+    return profiles.load(p).get("s3_scheme") or "https"
+
+
+def _running_pod(p, ns):
+    pod = demo_pod(p, ns)
+    if not pod or pod["status"] != "Running":
+        raise RuntimeError("the demo pod is not running")
+    return pod
+
+
+def read_file(p, ns, where, name):
+    """Returns (pod name, bytes) of /data/NAME (where=volume) or of the object NAME in the bucket (where=bucket)."""
+    import base64
+    _check_name(name)
+    pod = _running_pod(p, ns)
+    if where == "volume":
+        script = ('f="/data/$1"; [ -f "$f" ] || { echo "no file /data/$1" >&2; exit 3; }; '
+                  '[ "$(wc -c < "$f")" -le "$2" ] || { echo "the file is larger than $2 bytes" >&2; exit 4; }; base64 "$f"')
+        rc, out, err = kube.exec_(p, ns, pod["name"], "shell", ["sh", "-c", script, "sh", name, str(MAX_DOWNLOAD)], timeout=300)
+    elif where == "bucket":
+        if "s3" not in pod["containers"]:
+            raise RuntimeError("this pod has no bucket")
+        rc, out, err = _s3(p, ns, pod["name"], "get", name, str(MAX_DOWNLOAD), timeout=300)
+    else:
+        raise ValueError("where: volume or bucket")
+    if rc != 0:
+        raise RuntimeError(_clean_err(err) or f"exit {rc}")
+    return pod["name"], base64.b64decode(out)
+
+
+def delete_file(p, ns, where, name):
+    _check_name(name)
+    pod = _running_pod(p, ns)
+    if where == "volume":
+        rc, out, err = kube.exec_(p, ns, pod["name"], "shell",
+                                  ["sh", "-c", '[ -f "/data/$1" ] || { echo "no file /data/$1" >&2; exit 3; }; rm -f -- "/data/$1"', "sh", name], timeout=60)
+        what = f"/data/{name} on the CSI volume"
+    elif where == "bucket":
+        if "s3" not in pod["containers"]:
+            raise RuntimeError("this pod has no bucket")
+        rc, out, err = _s3(p, ns, pod["name"], "rm", name)
+        what = f"object {name} in the COSI bucket"
+    else:
+        raise ValueError("where: volume or bucket")
+    if rc != 0:
+        raise RuntimeError(_clean_err(err) or f"exit {rc}")
+    return {"pod": pod["name"], "deleted": what}
+
+
+# ---------- elbencho read and write benchmark (the demo pod's Benchmark tab)
+
+SIZE = re.compile(r"^([1-9][0-9]{0,4})([KMG])$")
+UNIT = {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3}
+BENCH_LIMIT = 1800
+
+
+def bench_args(o):
+    """Validates the form and builds elbencho's arguments. Nothing from the form reaches a shell."""
+    mode = o.get("mode")
+    if mode not in ("write", "read"):
+        raise ValueError("mode: write or read")
+    try:
+        t, n = int(o.get("threads", 0)), int(o.get("files", 0))
+    except (TypeError, ValueError):
+        raise ValueError("threads and files must be numbers") from None
+    if not 1 <= t <= 64 or not 1 <= n <= 256:
+        raise ValueError("threads 1 to 64, files per thread 1 to 256")
+    size, block = str(o.get("size", "")).upper(), str(o.get("block", "")).upper()
+    ms, mb = SIZE.match(size), SIZE.match(block)
+    if not ms or not mb:
+        raise ValueError("file size and block size such as 64M or 1M")
+    sb, bb = int(ms[1]) * UNIT[ms[2]], int(mb[1]) * UNIT[mb[2]]
+    if bb > sb:
+        raise ValueError("the block size cannot be larger than the file size")
+    args = ["elbencho", "-w", "-d"] if mode == "write" else ["elbencho", "-r"]
+    args += ["-t", str(t), "-n", "1", "-N", str(n), "-s", size, "-b", block]
+    if o.get("direct", True):
+        args.append("--direct")
+    if o.get("lat"):
+        args.append("--lat")
+    args += ["--nolive", BENCH_DIR]
+    return args, t * n * sb
+
+
+def _bench_pod(p, ns):
+    pod = _running_pod(p, ns)
+    if BENCH not in pod["containers"]:
+        raise RuntimeError("the demo pod has no elbencho container yet: add it first")
+    return pod
+
+
+async def bench(job, p, ns, o):
+    args, total = bench_args(o)
+    pod = await asyncio.to_thread(_bench_pod, p, ns)
+    # free space: the quota of the volume, plus what an earlier write run already uses (it is overwritten)
+    rc, out, err = await asyncio.to_thread(kube.exec_, p, ns, pod["name"], "shell", ["sh", "-c",
+        f"df -Pk /data | tail -1 | awk '{{print $4}}'; u=$(du -sk {BENCH_DIR} 2>/dev/null | cut -f1); echo ${{u:-0}}; "
+        f"find {BENCH_DIR} -type f 2>/dev/null | wc -l"], None, 30)
+    nums = [int(x) for x in out.split() if x.isdigit()] + [0, 0, 0]
+    avail, used, nfiles = nums[0] * 1024, nums[1] * 1024, nums[2]
+    job.add(f"== elbencho {o['mode']} in pod {pod['name']} on {pod['node']}")
+    job.add(f"  ok    {total / 1024 ** 2:.0f} MiB in {int(args[args.index('-t') + 1]) * int(args[args.index('-N') + 1])} files under {BENCH_DIR}"
+            f" · {avail / 1024 ** 2:.0f} MiB free on the volume")
+    if o["mode"] == "write" and total > (avail + used) * 0.95:
+        raise RuntimeError(f"{total / 1024 ** 2:.0f} MiB does not fit: {(avail + used) / 1024 ** 2:.0f} MiB are free on the 1 GiB volume. "
+                           "Use fewer threads, fewer files or smaller files")
+    if o["mode"] == "read" and nfiles == 0:
+        raise RuntimeError(f"no files to read in {BENCH_DIR}: run a write first, with the same settings")
+    if o["mode"] == "write":
+        # elbencho creates the folders inside the benchmark path (-d), but the path itself must exist
+        rc, out, err = await asyncio.to_thread(kube.exec_, p, ns, pod["name"], BENCH, ["mkdir", "-p", BENCH_DIR], None, 30)
+        if rc != 0:
+            raise RuntimeError(f"could not create {BENCH_DIR}: " + (err.strip() or f"exit {rc}"))
+    job.add("$ " + " ".join(args))
+    stop = {"now": False}
+    loop = asyncio.get_running_loop()
+    try:
+        rc = await asyncio.to_thread(kube.exec_stream, p, ns, pod["name"], BENCH, ["timeout", str(BENCH_LIMIT), *args],
+                                     lambda line: loop.call_soon_threadsafe(job.add, line), BENCH_LIMIT + 30, lambda: stop["now"])
+    except asyncio.CancelledError:
+        stop["now"] = True
+        await asyncio.to_thread(kube.exec_, p, ns, pod["name"], BENCH,
+                                ["sh", "-c", 'for d in /proc/[0-9]*; do [ "$(cat $d/comm 2>/dev/null)" = elbencho ] && kill ${d#/proc/}; done; true'], None, 30)
+        raise
+    await asyncio.sleep(0.2)
+    if rc == 124:
+        raise RuntimeError(f"elbencho was stopped after {BENCH_LIMIT} s")
+    if rc != 0:
+        raise RuntimeError(f"elbencho failed (exit {rc})" + (": read needs the files of a write run with the same threads, files and size" if o["mode"] == "read" else ""))
+
+
+async def bench_clean(job, p, ns):
+    pod = await asyncio.to_thread(_running_pod, p, ns)
+    job.add(f"== deleting {BENCH_DIR} through pod {pod['name']}")
+    rc, out, err = await asyncio.to_thread(kube.exec_, p, ns, pod["name"], "shell", ["sh", "-c",
+        f"n=$(find {BENCH_DIR} -type f 2>/dev/null | wc -l); rm -rf {BENCH_DIR} && echo \"  ok    $n benchmark files deleted\""], None, 300)
+    for line in out.splitlines():
+        job.add(line)
+    if rc != 0:
+        raise RuntimeError("could not delete the benchmark files: " + (err.strip() or f"exit {rc}"))
+
+
+async def bench_install(job, p, ns):
+    """Adds the elbencho container to a demo pod made before it existed. The pod restarts; /data stays on VAST."""
+    pod = await asyncio.to_thread(demo_pod, p, ns)
+    if not pod:
+        raise RuntimeError("no demo pod")
+    if BENCH in pod["containers"]:
+        job.add("  ok    the demo pod already has elbencho")
+        return
+    job.add(f"== adding container {BENCH} ({BENCH_IMAGE}) to Deployment {DEPLOY}")
+    body = {"spec": {"template": {"spec": {"containers": [bench_container()]}}}}
+    # strategic merge: containers are merged by name, so shell and s3 stay
+    await asyncio.to_thread(lambda: kube.apps(p).patch_namespaced_deployment(
+        DEPLOY, ns, body, _content_type="application/strategic-merge-patch+json"))
+    job.add("  ok    Deployment updated: the pod is replaced, the files on /data stay on VAST")
+
+    def running():
+        for r in kube.pods(p, ns):
+            if r["owner"] == DEPLOY and BENCH in r["containers"] and r["status"] == "Running" \
+                    and r["ready"].split("/")[0] == r["ready"].split("/")[1]:
+                return f"pod {r['name']} on {r['node']}"
+    await _wait(job, "the new demo pod (the first start pulls the elbencho image)", running, 600, 5)
 
 
 def restart(p, ns):
@@ -356,6 +555,7 @@ async def delete_files(job, p, ns):
     job.add(f"== files on the VAST volume (/data), through pod {pod['name']}")
     script = ('cd /data || exit 1; n=0; for f in * .[!.]*; do [ -f "$f" ] || continue; '
               'rm -f -- "$f" && echo "  ok    deleted /data/$f" && n=$((n+1)); done; echo "  ok    $n files deleted"; '
+              f'if [ -d {BENCH_DIR} ]; then rm -rf {BENCH_DIR} && echo "  ok    deleted the benchmark files ({BENCH_DIR})"; fi; '
               'left=$(find /data -mindepth 1 -maxdepth 1 -type f | wc -l); [ "$left" -eq 0 ] || { echo "  FAIL  $left files are left"; exit 1; }')
     rc, out, err = await asyncio.to_thread(kube.exec_, p, ns, pod["name"], "shell", ["sh", "-c", script], None, 120)
     for line in out.splitlines():

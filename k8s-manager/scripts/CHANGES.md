@@ -35,4 +35,10 @@ v1.21.3, KMM v2.7.0 (`kmm-v2.7.0.yaml`, images pinned), a registry on the contro
 `vastnfs/README.md` lists every change for RKE2. On the nodes it writes only `/var/lib/vast-kmm` and
 `/etc/rancher/rke2/registries.yaml` (workers, marked as its own), and `revert` removes both.
 
+`revert` does not rely on KMM to unload the client. KMM unloads with `modprobe -r sunrpc rpcrdma …`, sunrpc
+first, which always fails with "Module sunrpc is in use": its unload pods crash-loop and the Module never goes.
+So `revert` unloads the modules on each worker itself (`node.sh unload`: holders first, sunrpc last). Then it
+deletes the Module and removes the vastnfs entry from each node's NodeModulesConfig status, so KMM has nothing
+left to unload. A revert that stopped on this error can be run again.
+
 `node.sh`, `config.env`, `netcheck.sh`, `vast.env`, `cosi-v0.2.2.yaml` and `templates/` (except `csi/values.yaml`) are unchanged copies.

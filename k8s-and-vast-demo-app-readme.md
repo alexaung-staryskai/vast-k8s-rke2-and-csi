@@ -303,7 +303,7 @@ A Kubernetes manager for the cluster.
 | Bucket claim `demo-bucket` and bucket access `demo-bucket-access` | An S3 bucket view under the COSI path, and its keys in secret `demo-bucket-creds` |
 | Deployment `vast-demo` with one pod | – |
 
-The pod has two containers: `shell` with the VAST volume at `/data`, and `s3` with the S3 client. Both have
+The pod has three containers: `bench` (elbencho) with the VAST volume at `/data`, for the Benchmark tab; `shell` with the VAST volume at `/data`; and `s3` with the S3 client. The last two have
 the bucket keys at `/cosi`. The task waits until the volume is bound, the bucket is ready and the pod runs.
 The first start pulls the images, which can take a few minutes.
 
@@ -319,6 +319,36 @@ Two more buttons check the VAST NFS client from inside the pod:
 |---|---|
 | 🔀 Multipath + nconnect (k8sm-demo/demo-data) | The mount's `vers`, `proto`, `nconnect`, `remoteports` and VIP (`addr`), the number of NFS connections the kernel lists for it, and `multipath: on` when `remoteports` is set |
 | 🧩 VAST NFS driver version | The VAST NFS client version on the pod's node (for example `4.5.10.hf2`, loaded by KMM), or that the in-tree Linux NFS client is used |
+
+**Files tab** (the demo pod only). Lists the uploaded files on the VAST volume (`/data`) and the objects in
+the S3 bucket, with size and date, and where each comes from:
+
+- **⬇** (download): saves the file to your computer. It is read through the pod, up to 100 MB per file.
+- **🗑** (delete): removes the file from VAST, after you confirm. Each delete is recorded in the Log tab.
+- **⬆ Upload** opens the same upload box as step 10: drop or choose a file, optionally rename it, and tick
+  **Also copy it to the S3 bucket**. It is open already when there are no files. **⟳ Refresh** reads the list again.
+
+**Benchmark tab** (the demo pod only). It runs elbencho, a storage benchmark, in the pod's `bench`
+container, on files in `/data/elbencho` on the VAST volume.
+
+| Setting | Choices |
+|---|---|
+| Threads, Files per thread | 1 to 16 each. Every thread writes or reads its own files |
+| File size, Block size | 4M to 256M per file; I/O in blocks of 4K to 4M |
+| Direct I/O | On by default (`--direct`): reads come from VAST, not from the node's page cache |
+| Latency | `--lat`: also shows I/O latency |
+
+The tab shows the exact write and read commands, and the total size. The demo volume holds 1 GiB, so a
+write that does not fit is refused before it starts.
+
+- **✍ Write** creates the files; **📖 Read** reads them back (keep the same settings); **▶ Write, then read** does both.
+- The output streams in as elbencho runs. Throughput (MiB/s), IOPS, elapsed time and total MiB appear as cards
+  for each phase. **■ Stop** ends a run.
+- **🧹 Delete benchmark files** removes `/data/elbencho`, not the uploaded files.
+
+Runs take up to 30 minutes each, one at a time, and are recorded in the Log tab. A demo pod made before this
+version has no `bench` container: **Add elbencho to the demo pod** updates the Deployment. The pod is
+replaced, and the files on `/data` and in the bucket stay on VAST.
 
 ### 9. Views on VAST
 
@@ -350,7 +380,8 @@ The top line shows the demo pod, its node, and where `/data` is mounted from: a 
 
 1. **Upload a file**: drop a file, or click **Create a sample file**. Tick **Also copy it to the S3 bucket**
    to write it to both. Files up to 20 MB.
-2. The file appears under **On the VAST volume (/data)** and, if copied, **In the S3 bucket**.
+2. The file appears under **On the VAST volume (/data)** and, if copied, **In the S3 bucket**. Each row has
+   **⬇** (download) and **🗑** (delete), as in the demo pod's Files tab.
 3. **↻ Restart the pod**: deletes the pod. The Deployment starts a new one, with a new name and possibly on
    another node.
 4. **Persistence check** shows the old and new pod and how many files the new pod still sees.
@@ -361,7 +392,7 @@ Five steps, in this order. Each unlocks when the one before is done.
 
 | Step | Deletes | On VAST |
 |---|---|---|
-| 11.1 Delete the uploaded files | Every file in `/data` and every object in the bucket | Files and objects deleted. Views stay |
+| 11.1 Delete the uploaded files | Every file in `/data`, the benchmark files in `/data/elbencho`, and every object in the bucket | Files and objects deleted. Views stay |
 | 11.2 Clean up the pods | The demo namespace: pod, bucket access, bucket claim, volume claim | **Views, quota, bucket and data deleted.** Then it checks VMS that the views are gone |
 | 11.3 Remove the drivers | Both drivers, their secrets and classes, the COSI controller, Helm | – |
 | 11.4 Remove the VAST NFS client | Unloads it from the workers, then removes the registry, the KMM operator, cert-manager and the mirror entries that 6.1 added. Only if 6.1 was used | – |
@@ -382,7 +413,7 @@ tokens, and the Tenant Admin, role, pool and policies, which a replay reuses.
 The last item of the step list. Every execution in the profile is kept here, also across restarts:
 
 - script runs and tasks, such as install, configure, create and clean-up
-- uploads, pod restarts and deletes
+- uploads, file deletes, pod restarts and deletes
 - every command run in the Shell tab
 
 | Side | Shows |
@@ -407,7 +438,26 @@ The files are in `k8s-manager/profiles/NAME/logs/DATE-saved-ID/`.
 
 ## Architecture tab
 
-The first item of the step list, under **Overview**. It opens without a profile. A diagram shows the whole
+The first item of the step list, under **Overview**. It opens without a profile.
+
+**Data flow: Kubernetes to VAST views** comes first: a high-level diagram in the style of VAST's Data Flow
+page. Its columns, joined by curves, are: users and tools (kubectl, Helm, k8s-manager), the control plane
+(kube-apiserver, etcd, scheduler), the namespaces (k8sm-demo, vast-csi, vast-cosi, vast-kmm,
+kmm-operator-system, cert-manager), the objects (PVC, BucketClaim, demo pod, Module), the drivers and operators
+(CSI controller, COSI driver, KMM operator, cert-manager, registry), the worker nodes, the VAST cluster (VMS
+and the VIPs), and the views.
+
+- The curves are coloured by kind: Kubernetes API, VMS REST API, KMM, NFS data and S3 data.
+- The bar under each box is green when that part is on the cluster now, and dark when it is not there yet.
+- The worker names, the NFS client (VAST or in-tree) and the VIP addresses (from the storage class's
+  remoteports) come from the cluster.
+- Hovering a box isolates every flow through it. Clicking a box pins that, and **⟲ Clear isolation** shows
+  everything again.
+- Six scenario buttons isolate one story at a time, each with a one-line explanation: install the drivers,
+  the VAST NFS client, volume to NFS view, bucket to S3 view, the pod's data path, and k8s-manager.
+- **↻ Refresh** redraws with the latest state. **⛶ Full screen** shows the diagram on its own.
+
+Below it, a second diagram shows the whole
 setup: k8s-manager on your computer (browser, local server and its modules, scripts, secrets, profile folder),
 the RKE2 cluster on three VMs, and the VAST cluster (VMS, views, VIP pool), with the connections between them.
 

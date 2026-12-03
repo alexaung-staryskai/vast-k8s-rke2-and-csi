@@ -28,7 +28,7 @@ profiles, clusters and logs are kept.
 
 | Step | What it does | Runs |
 |---|---|---|
-| Architecture | A diagram of the app and what it drives, presented step by step with highlights | – |
+| Architecture | A high-level data flow from Kubernetes (kubectl, control plane, namespaces, objects, drivers, workers) to the VAST views, with live status and isolation per box or scenario; then a diagram of the app, presented step by step | Kubernetes API (state only) |
 | 1 Targets | The three VM IPs, SSH user and options, saved as a profile | – |
 | 2 Reach the VMs | Ping, SSH port and API port of each VM; then SSH login and sudo | `rke2.sh login` |
 | 3 RKE2 preflight | Read-only checks on every node | `rke2.sh preflight` |
@@ -37,17 +37,17 @@ profiles, clusters and logs are kept.
 | 6 Install CSI + COSI | Helm and both drivers. Does not contact VAST | `vast.sh preflight` / `install` |
 | 6.1 VAST NFS client | Optional: VAST's multipath NFS client on the workers, built and loaded by Kernel Module Management (KMM) | `kmm.sh preflight` / `install` / `verify` |
 | 7 Connect to VAST | Verify and configure each driver with its own path | `vast.sh verify` / `configure` |
-| 8 Demo pod | A Kubernetes manager: pods, volume claims, buckets, classes and nodes, with logs, shell, restart and delete. Creates the demo pod | Kubernetes API |
+| 8 Demo pod | A Kubernetes manager: pods, volume claims, buckets, classes and nodes, with logs, shell, restart and delete. Creates the demo pod. The demo pod also has a Files tab (list, upload, download and delete files and objects) and a Benchmark tab (elbencho write and read on the VAST volume) | Kubernetes API |
 | 9 Views on VAST | Shows the VAST view and quota behind each volume, and the bucket view behind each bucket | VMS API, read-only |
-| 10 Files + persistence | Upload to the volume and the bucket, restart the pod, list the files from the new pod | Kubernetes API |
-| 11 Clean up | 11.1 the uploaded files and bucket objects; 11.2 pods, volumes and buckets; 11.3 drivers; 11.4 the VAST NFS client; 11.5 RKE2, then reboot. Each unlocks when the one before is done | Kubernetes API, `vast.sh revert`, `kmm.sh revert`, `rke2.sh revert` / `reboot` |
+| 10 Files + persistence | Upload to the volume and the bucket, download or delete each file, restart the pod, list the files from the new pod | Kubernetes API |
+| 11 Clean up | 11.1 the uploaded files, benchmark files and bucket objects; 11.2 pods, volumes and buckets; 11.3 drivers; 11.4 the VAST NFS client; 11.5 RKE2, then reboot. Each unlocks when the one before is done | Kubernetes API, `vast.sh revert`, `kmm.sh revert`, `rke2.sh revert` / `reboot` |
 | Log | Every execution with its full output: a list on the left, the selected output on the right | – |
 
 Each step says what it shows, has a **Show result** button with the full output, and shows the exact script
 command it ran. Steps that delete or install ask you to type a word to confirm. While something runs, the
 console shows a progress bar, the elapsed time and what it is working on; **Copy** copies the whole output.
 
-The **Log** tab keeps every script run, task, upload, pod restart or delete, and shell command of the
+The **Log** tab keeps every script run, task, upload, file delete, benchmark run, pod restart or delete, and shell command of the
 profile, also after a restart of the app. The files are in `profiles/NAME/logs/`.
 
 ### Start-to-end script
@@ -67,7 +67,7 @@ Step 8 creates, in the demo namespace (default `k8sm-demo`):
 |---|---|
 | PersistentVolumeClaim `demo-data` | 1 GiB from class `vast-nfs`: a VAST view with a quota |
 | BucketClaim `demo-bucket` and BucketAccess `demo-bucket-access` | A bucket from class `vast-s3`, and its keys in secret `demo-bucket-creds` |
-| Deployment `vast-demo` | One pod with `busybox:1.36` (the volume at `/data`) and `amazon/aws-cli:2.43.1` (S3 commands) |
+| Deployment `vast-demo` | One pod with `busybox:1.36` (the volume at `/data`), `amazon/aws-cli:2.43.1` (S3 commands) and `breuner/elbencho:v3.4-1` (benchmark, the volume at `/data`) |
 | ConfigMap `demo-tools` | A small script that reads the bucket keys from the secret for the S3 commands |
 
 The S3 commands run inside the pod because the VAST S3 VIPs are usually reachable from the cluster only.

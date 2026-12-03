@@ -369,6 +369,66 @@ def demo_files(name: str):
     return demo.files(name, p["demo_namespace"])
 
 
+@app.get("/api/demo/{name}/file")
+def demo_file_download(name: str, where: str, file: str):
+    p = profiles.load(name)
+    try:
+        pod, data = demo.read_file(name, p["demo_namespace"], where, file)
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(400, str(e))
+    from urllib.parse import quote
+    return Response(data, media_type="application/octet-stream",
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(file)}", "Cache-Control": "no-store"})
+
+
+@app.post("/api/demo/{name}/file/delete")
+def demo_file_delete(name: str, data: dict = Body(...)):
+    p = profiles.load(name)
+    where, file = data.get("where") or "", data.get("file") or ""
+    try:
+        r = demo.delete_file(name, p["demo_namespace"], where, file)
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(400, str(e))
+    try:
+        jobs.record(name, "demo.delete", f"Delete {r['deleted']}", f"through pod {r['pod']}: delete {r['deleted']}", [f"  ok    deleted {r['deleted']}"])
+    except Exception:  # noqa: BLE001 - the file is gone; a failing log entry must not report otherwise
+        pass
+    return r
+
+
+@app.post("/api/demo/{name}/bench")
+async def demo_bench(name: str, data: dict = Body(...)):
+    """elbencho write or read on the demo pod's VAST volume, run as a task with live output."""
+    p = profiles.load(name)
+    try:
+        args, total = demo.bench_args(data)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    o = {k: data.get(k) for k in ("mode", "threads", "files", "size", "block", "direct", "lat")}
+    title = f"elbencho {o['mode']}: {o['threads']} threads x {o['files']} files x {str(o['size']).upper()}, block {str(o['block']).upper()}"
+    try:
+        job = runner.start_task(name, "demo.bench", title, lambda j: demo.bench(j, name, p["demo_namespace"], o))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    job.command = " ".join(args)
+    return job.view()
+
+
+@app.post("/api/demo/{name}/bench/{what}")
+async def demo_bench_admin(name: str, what: str):
+    p = profiles.load(name)
+    tasks = {"install": ("demo.bench_install", "Add elbencho to the demo pod", demo.bench_install),
+             "clean": ("demo.bench_clean", f"Delete the benchmark files ({demo.BENCH_DIR})", demo.bench_clean)}
+    if what not in tasks:
+        raise HTTPException(404, "unknown")
+    action, title, fn = tasks[what]
+    try:
+        job = runner.start_task(name, action, title, lambda j: fn(j, name, p["demo_namespace"]))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    return job.view()
+
+
 PLAIN = re.compile(r"^[A-Za-z0-9._@+-]{1,64}$")
 
 
