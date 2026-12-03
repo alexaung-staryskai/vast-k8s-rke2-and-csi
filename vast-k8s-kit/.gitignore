@@ -1,0 +1,6 @@
+# made by the scripts; site.env has your site values
+site.env
+out/
+vendor/
+.cache/
+__pycache__/

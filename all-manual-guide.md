@@ -10,12 +10,22 @@ This guide builds everything by hand, with every command:
 6. Clean-up back to the starting point
 7. Troubleshooting
 
-It does by hand what the scripts in this project (`rke2/rke2.sh`, `vast/vast.sh`) and the k8s-manager app
-do automatically. Use one method or the other for a given cluster.
+**Scope.** This guide is for an RKE2 cluster on Rocky Linux 9 / RHEL 9 or Ubuntu VMs that it builds itself.
+
+| You have | Do this |
+|---|---|
+| OpenShift, or another existing Kubernetes cluster | Use the kit in `vast-k8s-kit/` instead: [vast-k8s-kit/MANUAL.md](vast-k8s-kit/MANUAL.md) |
+| An RKE2 cluster already | Skip sections 1, 2 and 3, and 13.5 to 13.7. Keep the idea of 2.6: `kubectl` must work, with `KUBECONFIG` pointing at your cluster |
+| Nothing yet | Follow every section |
+
+It does by hand what the scripts in this project (`rke2/rke2.sh`, `vast/vast.sh`, `k8s-manager/scripts/kmm/kmm.sh`) and the
+k8s-manager app do automatically. Use one method or the other for a given cluster. Every YAML file it
+applies is prepared for your site first, in one place: [Prepare your YAML files](#prepare-your-yaml-files).
 
 ## Contents
 
 - [0. Before you start](#0-before-you-start)
+  - [Prepare your YAML files](#prepare-your-yaml-files)
 - [1. Prepare the VMs](#1-prepare-the-vms)
 - [2. Install RKE2](#2-install-rke2)
 - [3. kubectl on your computer](#3-kubectl-on-your-computer)
@@ -75,6 +85,7 @@ Each block starts with one of these labels:
 | VMs | 3 × Ubuntu 22.04/24.04 or Rocky Linux 9.5, x86_64 or aarch64, systemd |
 | VMs | At least 2 vCPU, 4 GB RAM, 15 GB free on `/var/lib` each |
 | VMs | One user with a password and `sudo` |
+| Workers, only for the VAST NFS client ([8.5](#85-optional-the-vast-nfs-multipath-client-kmm)) | **Rocky Linux 9 / RHEL 9.** The build refuses other kernels. The cluster itself may run on Ubuntu, but then skip 8.5 and use the Linux NFS client |
 | VMs | Internet access to `github.com`, `get.helm.sh`, Docker Hub, `registry.k8s.io` (and on Rocky, `rpm.rancher.io` and `dl.rockylinux.org`) |
 | VMs | Reach the VMS on 443, and every VIP of the pool on 2049 and 111 (NFS) and 443 (S3) |
 | Computer | `ssh`, `curl`, `kubectl`, Python 3 |
@@ -100,6 +111,108 @@ VMS or VAST VIP networks. Choose other ranges in step 2 if they do.
 
 If you can, take a hypervisor snapshot of every VM now. It is the only exact rollback. The steps below also
 save a baseline so that [clean-up](#13-clean-up) can undo the changes without one.
+
+### Prepare your YAML files
+
+Every file this guide applies to Kubernetes is listed here, with the values you must change for your site.
+You fill in one settings file, then generate all the files into a folder of your own, `my-yaml/`. Review
+it, and keep it: it is the record of what you applied. Each later step names the file it uses.
+
+You can do this now with the values you plan to use, and run it again after section 4 if a name changes.
+
+**Values to change**
+
+| Setting | Example | Goes into | Where to find it |
+|---|---|---|---|
+| Tenant | `my-tenant` | A comment in each claim file. The token's user decides the tenant | VMS UI > Tenants |
+| VIP pool | `my-pool` | `csi/values.yaml`, `cosi/values.yaml` | Network Access > Virtual IP Pools ([4.1](#41-objects-in-the-tenant)) |
+| NFS view policy | `my-nfs-policy` | `csi/values.yaml` | Element Store > View Policies ([4.1](#41-objects-in-the-tenant)) |
+| S3 view policy | `my-s3-policy` | `cosi/values.yaml` | Element Store > View Policies ([4.1](#41-objects-in-the-tenant)) |
+| CSI path | `/k8s-demo` | `csi/values.yaml`: volumes go under `/k8s-demo/csi` | Your choice ([4.2](#42-paths)) |
+| COSI path | `/k8s-demo-cosi` | `cosi/values.yaml`: buckets go under `/k8s-demo-cosi/cosi`. Not inside an S3 view | Your choice ([4.2](#42-paths)) |
+| S3 scheme | `https` | `cosi/values.yaml` | `https`, unless your S3 VIPs serve only plain HTTP |
+| VIP ranges, only with the VAST NFS client | `172.16.0.10-172.16.0.13` | `csi/values.yaml`: `remoteports=` in the mount options. Ranges `A-B`, joined with `~` | The pool's IP ranges ([5](#5-check-the-network-from-the-nodes-to-vast)) |
+| Control-plane IP, only for KMM | `192.0.2.11` | `kmm/module.yaml` (image address), `kmm/registries.yaml` | Your control-plane node |
+| Registry port, only for KMM | `30500` | `kmm/registry.yaml`, `kmm/module.yaml`, `kmm/registries.yaml` | A free node port, 30000 to 32767 |
+| VAST NFS version, only for KMM | `4.5.10.hf2` | `kmm/module.yaml` | `latest` in `https://vast-nfs.s3.amazonaws.com/meta.json` |
+
+The VMS host and the API token are **not** in any file. They go into the cluster as a secret, with the token
+typed at a hidden prompt ([9.1](#91-secrets-with-the-token)).
+
+**The files**
+
+| File in `my-yaml/` | Made from | What changes | Applied in |
+|---|---|---|---|
+| `cosi-v0.2.2.yaml` | `vast/cosi-v0.2.2.yaml` | Nothing: the upstream COSI controller and CRDs | [7](#7-install-the-cosi-controller) |
+| `csi/values.yaml` | `k8s-manager/scripts/vast/templates/csi/values.yaml` | VIP pool, NFS policy, CSI path, mount options | [9.2](#92-classes) |
+| `cosi/values.yaml` | `k8s-manager/scripts/vast/templates/cosi/values.yaml` | VIP pool, S3 policy, COSI path, S3 scheme | [9.2](#92-classes) |
+| `csi/namespace.yaml`, `csi/pvc.yaml`, `csi/pod.yaml` | same folder | Names and size, if you like | Not used by this guide: starting points for your own applications, once [9](#9-connect-the-drivers-to-vast) is done |
+| `cosi/namespace.yaml`, `cosi/bucketclaim.yaml`, `cosi/bucketaccess.yaml` | same folder | Names, if you like | Not used by this guide: starting points for your own applications, once [9](#9-connect-the-drivers-to-vast) is done |
+| `kmm/cert-manager.yaml` | Downloaded in [8.5.2](#852-cert-manager) | Nothing | [8.5.2](#852-cert-manager) |
+| `kmm/kmm-v2.7.0.yaml` | `k8s-manager/scripts/kmm/kmm-v2.7.0.yaml` | Nothing: KMM with its images pinned | [8.5.3](#853-the-kmm-operator) |
+| `kmm/registry.yaml` | `k8s-manager/scripts/kmm/vastnfs/registry.yaml` | Registry image and port | [8.5.4](#854-the-registry) |
+| `kmm/registries.yaml` | Written by the commands below | Control-plane IP and port | [8.5.5](#855-let-the-workers-pull-from-it), on each worker |
+| `kmm/dockerfile.yaml` | `k8s-manager/scripts/kmm/vastnfs/dockerfile.yaml` | Nothing: how KMM builds the VAST NFS client | [8.5.6](#856-the-build-instructions-and-the-module) |
+| `kmm/module.yaml` | `k8s-manager/scripts/kmm/vastnfs/module.yaml` | Image address and VAST NFS version | [8.5.6](#856-the-build-instructions-and-the-module) |
+
+The demo pod of [section 10](#10-create-a-pod-with-a-vast-volume-and-bucket) has its own YAML in that section:
+it needs no site values.
+
+**[computer]** In the project folder, write the settings file, then change every value in it to yours:
+
+```bash
+cat > my-site.env <<'EOF'
+TENANT=my-tenant
+VIP_POOL=my-pool
+NFS_POLICY=my-nfs-policy
+S3_POLICY=my-s3-policy
+CSI_PATH=/k8s-demo
+COSI_PATH=/k8s-demo-cosi
+S3_SCHEME=https
+# Only with the VAST NFS client (8.5). Leave VIP_RANGES empty for the Linux NFS client.
+VIP_RANGES=
+CONTROL_PLANE_IP=192.0.2.11
+REGISTRY_PORT=30500
+VASTNFS_VERSION=4.5.10.hf2
+EOF
+```
+
+Generate the files:
+
+```bash
+set -a; . ./my-site.env; set +a
+T=k8s-manager/scripts/vast/templates; K=k8s-manager/scripts/kmm; OUT=my-yaml
+if [ -n "$VIP_RANGES" ]; then
+  MO="[\"nconnect=8\", \"noatime\", \"nodiratime\", \"rsize=1048576\", \"wsize=1048576\", \"tcp\", \"vers=3\", \"remoteports=$VIP_RANGES\"]"
+else MO="[]"; fi
+fill(){ sed -e "s|__TENANT__|$TENANT|g" -e "s|__VIP_POOL__|$VIP_POOL|g" \
+  -e "s|__NFS_POLICY__|$NFS_POLICY|g" -e "s|__S3_POLICY__|$S3_POLICY|g" \
+  -e "s|__PATH__/csi|$CSI_PATH/csi|g" -e "s|__PATH__/cosi|$COSI_PATH/cosi|g" \
+  -e "s|__S3_SCHEME__|$S3_SCHEME|g" -e "s|__NFS_MOUNT_OPTIONS__|$MO|g" \
+  -e "s|__REGISTRY_IMAGE__|docker.io/library/registry:3.1.2|g" -e "s|__PORT__|$REGISTRY_PORT|g" \
+  -e "s|__VASTNFS_VERSION__|$VASTNFS_VERSION|g" \
+  -e "s|__IMAGE__|$CONTROL_PLANE_IP:$REGISTRY_PORT/vast-kmm/vastnfs:\${KERNEL_FULL_VERSION}-vastnfs-$VASTNFS_VERSION|g" "$1"; }
+mkdir -p $OUT/csi $OUT/cosi $OUT/kmm
+for f in $T/csi/*.yaml; do fill "$f" > $OUT/csi/${f##*/}; done
+for f in $T/cosi/*.yaml; do fill "$f" > $OUT/cosi/${f##*/}; done
+for f in registry module dockerfile; do fill $K/vastnfs/$f.yaml > $OUT/kmm/$f.yaml; done
+cp vast/cosi-v0.2.2.yaml $OUT/; cp $K/kmm-v2.7.0.yaml $OUT/kmm/
+printf 'mirrors:\n  "%s:%s":\n    endpoint:\n      - "http://%s:%s"\n' \
+  "$CONTROL_PLANE_IP" "$REGISTRY_PORT" "$CONTROL_PLANE_IP" "$REGISTRY_PORT" > $OUT/kmm/registries.yaml
+grep -rn '__[A-Z_]*__' $OUT && echo "PLACEHOLDERS LEFT: check my-site.env" || echo "my-yaml is ready"
+find $OUT -type f | sort
+```
+
+`${KERNEL_FULL_VERSION}` stays in `kmm/module.yaml` as it is: KMM fills it in for each node's kernel.
+
+Then read the two files that matter most, and check each value against VAST:
+
+```bash
+cat my-yaml/csi/values.yaml my-yaml/cosi/values.yaml
+```
+
+The `storageClasses` and `bucketClasses` in them **cannot be changed after they are created** without
+reinstalling the driver. Only `mountOptions` can be changed later.
 
 ---
 
@@ -395,9 +508,31 @@ this `KUBECONFIG`, on your computer or on the control plane.
 
 ## 4. Prepare VAST
 
+**VAST terms used below**
+
+| Term | Means |
+|---|---|
+| VMS | VAST Management Service: the web UI and REST API that manage the VAST cluster |
+| Tenant | An isolated part of the VAST cluster, with its own views, users and settings |
+| Tenant Admin vs Cluster Admin | A Tenant Admin manages one tenant only. A Cluster Admin manages the whole cluster and every tenant |
+| VIP pool | A set of virtual IPs that clients connect to. The **Protocols** role means it serves NFS and S3 data |
+| View | A path on VAST exposed to clients over NFS, S3 or SMB |
+| View policy | The access rules of a view: which hosts, which protocols, root squash and so on |
+| Security flavor | The permission model of a view policy (for example NFS). **S3 native** is the flavor for S3 buckets |
+| Realm | A group of permissions in a role. **Logical** covers views, quotas and policies. **Security** covers users and tokens |
+| Trash folder access | A cluster setting that lets clients delete folders fast by moving them to a trash folder |
+| Element Store | The VAST file and object namespace, and the VMS UI menu for views, policies and quotas |
+
+**Who does this**
+
+| Step | Done by |
+|---|---|
+| Tenant, VIP pool, view policies, Trash folder setting (4.1), role and manager (4.3) | A VAST **Cluster Admin** |
+| API token (4.4) | The **Tenant Admin** (or a Cluster Admin) |
+
 ### 4.1 Objects in the tenant
 
-**[VMS UI]** All in the same tenant (`my-tenant`):
+**[VMS UI]**, as a Cluster Admin. All in the same tenant (`my-tenant`):
 
 | Object | Where | Settings |
 |---|---|---|
@@ -405,6 +540,10 @@ this `KUBECONFIG`, on your computer or on the control plane.
 | View policy `my-nfs-policy` | Element Store > View Policies | Tenant `my-tenant`, NFS allowed for the node IPs, a security flavor that suits NFS (for example NFS) |
 | View policy `my-s3-policy` | Element Store > View Policies | Tenant `my-tenant`, S3 native flavor |
 | Trash folder access | Settings > Cluster > General | **On**. Needed by COSI, and by CSI to delete volumes |
+
+The NFS view policy must allow the **worker node IPs** in its host-based access rules, or mounts fail. For the
+demo, **root squash must be off** in it, or the pod cannot write `/data` as root (see 14.2, "permission denied
+writing `/data`").
 
 ### 4.2 Paths
 
@@ -437,7 +576,7 @@ Admin create it.
 
 ```bash
 python3 -m venv ~/.vastpy && ~/.vastpy/bin/pip install vastpy
-read -rs "TA_PASS?Tenant Admin password: "; echo          # zsh; in bash: read -rsp 'Password: ' TA_PASS; echo
+read -rsp 'Tenant Admin password: ' TA_PASS; echo       # bash; in zsh: read -rs "TA_PASS?Tenant Admin password: "; echo
 ~/.vastpy/bin/vastpy-cli --address vms.example.com --user k8s-admin \
   --password "$TA_PASS" --tenant-name my-tenant \
   post apitokens owner=k8s-admin name=k8s-drivers
@@ -446,7 +585,13 @@ unset TA_PASS
 
 Give `--address` as a bare host name, without `https://`.
 
-**Option B**, a Cluster Admin in the VAST CLI (`vcli`):
+`--password` puts the password on the command line, so other users of the same machine can see it in the
+process list while vastpy runs. Run this on a single-user computer, or use Option B.
+
+vastpy prints the token once. Copy it into a password manager, not into a file.
+
+**Option B**, a Cluster Admin in the VAST CLI (`vcli`). `vcli` runs on VAST itself: SSH to a CNode or to the VMS
+management address as the VAST admin user, then run `vcli`:
 
 ```
 vcli: admin> apitoken create --owner k8s-admin --name k8s-drivers
@@ -459,10 +604,16 @@ it is entered at a hidden prompt into the variable `VMS_TOKEN`.
 
 **[computer]** Read-only. The token goes to curl on its input, so it does not show in the process list.
 
+**If VMS has a self-signed or internal-CA certificate**, the first curl fails with a certificate error. Get the
+CA certificate from the VAST admin, save it (for example `~/k8s-demo/vms-ca.pem`), and add
+`--cacert ~/k8s-demo/vms-ca.pem` to the `curl` inside the `vms()` function below. The drivers need the same CA:
+see the `ssl_cert` key in [9.1](#91-secrets-with-the-token).
+
 ```bash
-read -rs "VMS_TOKEN?VMS API token: "; echo               # bash: read -rsp 'VMS API token: ' VMS_TOKEN; echo
+read -rsp 'VMS API token: ' VMS_TOKEN; echo              # bash; in zsh: read -rs "VMS_TOKEN?VMS API token: "; echo
 vms(){ printf 'header = "Authorization: Api-Token %s"\n' "$VMS_TOKEN" |
   curl -sS -K - -G "https://vms.example.com/api/v8/$1/" --data-urlencode page_size=1000; }
+# with an internal CA: curl -sS --cacert ~/k8s-demo/vms-ca.pem -K - -G ...
 
 vms vippools | python3 -c 'import sys,json; d=json.load(sys.stdin); d=d.get("results",d) if isinstance(d,dict) else d
 for p in d: print(p.get("tenant_name"), p["name"], p.get("ip_ranges"))'
@@ -497,8 +648,14 @@ for v in d:
 ```bash
 vms vippools | python3 -c 'import sys,json; d=json.load(sys.stdin); d=d.get("results",d) if isinstance(d,dict) else d
 for p in d:
-    if p["name"]=="my-pool": print(p.get("ip_ranges"))'
+    if p["name"]=="my-pool":
+        r=p.get("ip_ranges") or []
+        print(r)
+        print("VIP_RANGES=" + "~".join(str(x[0])+"-"+str(x[-1]) for x in r))'
 ```
+
+The first line is the list from VMS: `[start, end]` pairs. The second line is the same ranges as `A-B~C-D`.
+Put this in `VIP_RANGES` ([section 0](#prepare-your-yaml-files)) if you install the VAST NFS client.
 
 **[all nodes]** Put the VIPs in `VIPS` and test every port:
 
@@ -546,7 +703,7 @@ v0.2.2 (API `objectstorage.k8s.io/v1alpha1`). This project has the manifest in
 
 ```bash
 kubectl get crd buckets.objectstorage.k8s.io      # must say NotFound
-kubectl create -f vast/cosi-v0.2.2.yaml
+kubectl create -f my-yaml/cosi-v0.2.2.yaml        # prepared in section 0, the same as vast/cosi-v0.2.2.yaml
 kubectl -n container-object-storage-system rollout status deploy/container-object-storage-controller --timeout=300s
 kubectl get crd | grep objectstorage              # 5 CRDs
 ```
@@ -599,6 +756,9 @@ kubectl get pods -n vast-cosi
 kubectl get csidriver csi.vastdata.com
 ```
 
+Every pod must be `Running`, with READY showing all containers (for example `3/3`). That includes the COSI
+provisioner pod (`cosi-vast-provisioner-...`) in `vast-cosi`.
+
 The node pods run on the two workers only, because the control plane is tainted.
 
 ### 8.5 Optional: the VAST NFS multipath client (KMM)
@@ -608,8 +768,11 @@ over every VIP of the pool (`remoteports=`), instead of one connection to one VI
 
 The VAST NFS client is a set of kernel modules that replace the in-tree NFS modules (`sunrpc`, `nfs`,
 `nfsv3`, `nfsv4`, ...). **Kernel Module Management (KMM)** builds them for the workers' exact kernel inside
-the cluster and loads them on each worker. This follows VAST's KMM package for OpenShift,
-[vast-data/openshift-vastnfs-kmm-operator](https://github.com/vast-data/openshift-vastnfs-kmm-operator)
+the cluster and loads them on each worker. This follows VAST's older KMM package for OpenShift,
+[vast-data/openshift-vastnfs-kmm-operator](https://github.com/vast-data/openshift-vastnfs-kmm-operator),
+adapted for RKE2. VAST has since merged it into
+[vast-data/vastnfs-kmm-operator](https://github.com/vast-data/vastnfs-kmm-operator), which
+[vast-k8s-kit/](vast-k8s-kit/MANUAL.md) uses for OpenShift and other Kubernetes
 (docs: [VAST NFS Client Install / Upgrade Using KMM on OpenShift](https://docs.vastdata.com/develop/docs/vast-nfs-client-install-upgrade-using-kmm-on-openshift)).
 On RKE2, these things differ from OpenShift:
 
@@ -623,7 +786,8 @@ On RKE2, these things differ from OpenShift:
 
 The files are in this project, in `k8s-manager/scripts/kmm/`: `kmm-v2.7.0.yaml` (KMM with pinned images),
 and `vastnfs/` (the Module, the Dockerfile and the registry). `vastnfs/README.md` lists each change from VAST's
-files. `kmm.sh` in that folder does all of 8.5 and 13.4; the steps below are what it runs.
+files. `kmm.sh` in that folder does all of 8.5 and 13.4; the steps below are what it runs. The steps apply
+the copies with your values in `my-yaml/kmm/` ([section 0](#prepare-your-yaml-files)).
 
 **When:** after 8.4 and **before 9.2**, so that 9.2 can create the storage class with the multipath options.
 If 9.2 is already done, change the class afterwards (see 9.2). **Nothing may use an NFS volume on the workers**
@@ -632,6 +796,10 @@ while the modules are swapped: delete pods with VAST volumes first.
 The example control plane is `192.0.2.11`. Run the **[computer]** blocks from the project folder.
 
 #### 8.5.1 Check the workers
+
+**Rocky Linux 9 / RHEL 9 workers only.** The build refuses other kernels.
+
+KMM builds one image per kernel. Run the same kernel on all workers, so it builds once.
 
 **[workers]** A Rocky Linux / RHEL 9 kernel, the same on both, no Secure Boot, no NFS mounts:
 
@@ -648,9 +816,19 @@ The nodes download from `dl.rockylinux.org`, `vast-nfs.s3.amazonaws.com`, Docker
 
 #### 8.5.2 cert-manager
 
-**[computer]** Download it, check it, and apply it. `--server-side` also completes an earlier run that stopped halfway:
+**[computer]** First check whether the cluster already has cert-manager:
 
 ```bash
+kubectl get crd certificates.cert-manager.io       # NotFound: install it below
+```
+
+If the CRD is listed, cert-manager is already there: **do not apply our copy**. Run only `cd my-yaml/kmm` (the
+KMM steps below run there), then the webhook wait loop below, then 8.5.3. Note that you did not install it, so that 13.4 leaves it in place.
+
+**[computer]** Download it into `my-yaml/kmm`, check it, and apply it. `--server-side` also completes an earlier run that stopped halfway:
+
+```bash
+cd my-yaml/kmm                        # prepared in section 0; the KMM steps below run here
 curl -fsSLO https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml
 echo "c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74  cert-manager.yaml" | shasum -a 256 -c
 kubectl apply --server-side -f cert-manager.yaml
@@ -678,10 +856,16 @@ done
 
 #### 8.5.3 The KMM operator
 
-**[computer]**
+**[computer]** First check whether the cluster already has KMM:
 
 ```bash
-cd k8s-manager/scripts/kmm
+kubectl get crd modules.kmm.sigs.x-k8s.io          # NotFound: install it below
+```
+
+If the CRD is listed, KMM is already there: **do not apply our copy**. Skip to 8.5.4, and note that you did
+not install it, so that 13.4 leaves it in place. Otherwise, install it:
+
+```bash
 kubectl apply --server-side -f kmm-v2.7.0.yaml
 kubectl -n kmm-operator-system wait --for=condition=Available deploy --all --timeout=300s
 ```
@@ -703,45 +887,63 @@ chcon -R -t container_file_t /var/lib/vast-kmm/registry      # SELinux enforcing
 ```bash
 kubectl create namespace vast-kmm
 kubectl label namespace vast-kmm pod-security.kubernetes.io/enforce=privileged
-sed -e 's|__REGISTRY_IMAGE__|docker.io/library/registry:3.1.2|' -e 's|__PORT__|30500|' vastnfs/registry.yaml | kubectl apply -f -
+kubectl apply -f registry.yaml               # your registry port is in it
 kubectl -n vast-kmm rollout status deploy/vastnfs-registry
 curl -s http://192.0.2.11:30500/v2/ && echo registry answers
 ```
 
+In the `curl`, use your control-plane IP and `REGISTRY_PORT` (section 0) in place of `192.0.2.11:30500`.
+
+`registry.yaml` pins the registry to the control plane with `nodeSelector: kubernetes.io/hostname: control-plane`.
+`control-plane` is the control-plane node's name and must match `kubectl get nodes`. If yours differs, edit
+`my-yaml/kmm/registry.yaml` before you apply it, or the registry pod stays Pending.
+
 #### 8.5.5 Let the workers pull from it
 
-**[workers]** containerd pulls from that registry over plain HTTP. One worker at a time:
+containerd pulls from that registry over plain HTTP. **[computer]** Copy the prepared file to each worker:
 
 ```bash
-cat > /etc/rancher/rke2/registries.yaml <<'EOF'
-mirrors:
-  "192.0.2.11:30500":
-    endpoint:
-      - "http://192.0.2.11:30500"
-EOF
-chmod 600 /etc/rancher/rke2/registries.yaml
+for w in 192.0.2.12 192.0.2.13; do scp registries.yaml k8sadmin@$w:/tmp/registries.yaml; done
+```
+
+**[workers]** One worker at a time:
+
+```bash
+install -m 600 /tmp/registries.yaml /etc/rancher/rke2/registries.yaml && rm /tmp/registries.yaml
+cat /etc/rancher/rke2/registries.yaml                 # your control-plane IP and port
 systemctl restart rke2-agent
 curl -s -o /dev/null -w '%{http_code}\n' http://192.0.2.11:30500/v2/     # 200
 ```
 
+In the `curl`, use your control-plane IP and `REGISTRY_PORT`.
+
 **[computer]** Before the next worker: `kubectl wait --for=condition=Ready node/worker-1 --timeout=180s`.
+Use your node names (`kubectl get nodes`).
 
 #### 8.5.6 The build instructions and the Module
 
-**[computer]** The latest VAST NFS version is `latest` in `https://vast-nfs.s3.amazonaws.com/meta.json`. Keep
-`${KERNEL_FULL_VERSION}` as it is, in single quotes: KMM fills it in.
+**[computer]** `module.yaml` has your VAST NFS version and image address from section 0. Its
+`${KERNEL_FULL_VERSION}` stays as it is: KMM fills it in.
 
 ```bash
-V=4.5.10.hf2
-kubectl apply -f vastnfs/dockerfile.yaml
-sed -e "s|__VASTNFS_VERSION__|$V|" \
-    -e 's|__IMAGE__|192.0.2.11:30500/vast-kmm/vastnfs:${KERNEL_FULL_VERSION}-vastnfs-'"$V"'|' vastnfs/module.yaml | kubectl apply -f -
+grep -n 'containerImage' module.yaml      # your control-plane IP, port and VAST NFS version
+kubectl apply -f dockerfile.yaml
+kubectl apply -f module.yaml
+cd -                                      # back to the project folder
 ```
 
 If the Module is refused because KMM's webhook is not ready yet, wait 10 seconds and apply it again. It only
 applies to nodes with the label `vast-demo/vastnfs=true`, so nothing happens yet.
 
 #### 8.5.7 Free the in-tree NFS modules
+
+**In production**, cordon and drain each worker before you swap its modules, and uncordon it after 8.5.9.
+Every NFS user on the node is affected, not only VAST volumes. **[computer]**, with your node name:
+
+```bash
+kubectl drain NODE --ignore-daemonsets --delete-emptydir-data     # before 8.5.7 on that node
+kubectl uncordon NODE                                             # after 8.5.9 on that node
+```
 
 **[workers]** As in VAST's `graceful_unload.sh`. KMM removes `rpcrdma` and `sunrpc` itself, so those two must be
 loaded and otherwise unused:
@@ -759,7 +961,8 @@ cat /sys/module/sunrpc/refcnt                     # 1: only rpcrdma uses it
 #### 8.5.8 Build and load
 
 **[computer]** Label the workers. KMM builds the image once per kernel (about 5 minutes on these VMs, up to 30),
-pushes it to the registry, and starts a worker pod on each node that loads it:
+pushes it to the registry, and starts a worker pod on each node that loads it. Use your node names
+(`kubectl get nodes`):
 
 ```bash
 kubectl label node worker-1 worker-2 vast-demo/vastnfs=true
@@ -803,7 +1006,7 @@ namespace.
 can answer HTTP 400 when both are given.
 
 ```bash
-read -rsp 'VMS API token: ' VMS_TOKEN; echo
+read -rsp 'VMS API token: ' VMS_TOKEN; echo              # bash; in zsh: read -rs "VMS_TOKEN?VMS API token: "; echo
 for ns in vast-csi vast-cosi; do
   printf %s "$VMS_TOKEN" | kubectl -n $ns create secret generic vast-mgmt \
     --from-literal=endpoint=vms.example.com --from-file=token=/dev/stdin
@@ -822,12 +1025,43 @@ If VMS does not have a publicly trusted certificate, add `--from-file=ssl_cert=/
 
 ### 9.2 Classes
 
-**[control plane]** **Check every value before running this.** Kubernetes does not allow these classes to be
-changed later: changing them means uninstalling the driver and installing it again.
+**Check every value before running this.** Kubernetes does not allow these classes to be changed later:
+changing them means uninstalling the driver and installing it again.
+
+**[computer]** **Check that the snapshot CRDs exist.** The `snapshotClasses:` block in `csi-values.yaml` needs them:
+
+```bash
+kubectl get crd volumesnapshotclasses.snapshot.storage.k8s.io
+```
+
+RKE2 ships them, so this lists the CRD. If it says `NotFound`, do one of these before the `helm` commands:
+
+- Install the CRDs and the snapshot controller from [kubernetes-csi/external-snapshotter](https://github.com/kubernetes-csi/external-snapshotter)
+- Or remove the `snapshotClasses:` block from `my-yaml/csi/values.yaml`. You then have no `vast-snapshot` class
+
+**[computer]** Copy the two values files you prepared in section 0 to the control plane:
+
+```bash
+scp my-yaml/csi/values.yaml k8sadmin@192.0.2.11:/tmp/csi-values.yaml
+scp my-yaml/cosi/values.yaml k8sadmin@192.0.2.11:/tmp/cosi-values.yaml
+```
+
+**[control plane]**
 
 ```bash
 cd /root/vast
-cat > csi-values.yaml <<'EOF'
+install -m 600 /tmp/csi-values.yaml csi-values.yaml && install -m 600 /tmp/cosi-values.yaml cosi-values.yaml
+rm /tmp/csi-values.yaml /tmp/cosi-values.yaml
+cat csi-values.yaml cosi-values.yaml          # your pool, policies and paths
+helm upgrade --install vastcsi vastcsi-2.7.4.tgz -n vast-csi -f csi-values.yaml --atomic --timeout 10m
+helm upgrade --install vastcosi vastcosi-2.7.4.tgz -n vast-cosi -f cosi-values.yaml --atomic --timeout 10m
+```
+
+With the example values, the two files read as follows. The lines marked `# yours` are the ones section 0
+fills in:
+
+```yaml
+# csi-values.yaml
 verifySsl: true
 node:
   propagateHostMountOptions: false
@@ -835,32 +1069,31 @@ storageClasses:
   vast-nfs:
     secretName: vast-mgmt
     secretNamespace: vast-csi
-    vipPool: "my-pool"
-    viewPolicy: "my-nfs-policy"
-    storagePath: "/k8s-demo/csi"
+    vipPool: "my-pool"                      # yours
+    viewPolicy: "my-nfs-policy"             # yours
+    storagePath: "/k8s-demo/csi"            # yours: CSI_PATH/csi
     setDefaultStorageClass: false
-    mountOptions: []
+    mountOptions: []                        # yours: the multipath options when VIP_RANGES is set
 snapshotClasses:
   vast-snapshot:
     secretName: vast-mgmt
     secretNamespace: vast-csi
     setDefaultSnapshotClass: false
-EOF
-cat > cosi-values.yaml <<'EOF'
+```
+
+```yaml
+# cosi-values.yaml
 verifySsl: true
 bucketClasses:
   vast-s3:
     secretName: vast-mgmt
     secretNamespace: vast-cosi
-    vipPool: "my-pool"
-    viewPolicy: "my-s3-policy"
-    storagePath: "/k8s-demo-cosi/cosi"
-    scheme: "https"
+    vipPool: "my-pool"                      # yours
+    viewPolicy: "my-s3-policy"              # yours
+    storagePath: "/k8s-demo-cosi/cosi"      # yours: COSI_PATH/cosi
+    scheme: "https"                         # yours
 bucketAccessClasses:
   vast-s3-key: {}
-EOF
-helm upgrade --install vastcsi vastcsi-2.7.4.tgz -n vast-csi -f csi-values.yaml --atomic --timeout 10m
-helm upgrade --install vastcosi vastcosi-2.7.4.tgz -n vast-cosi -f cosi-values.yaml --atomic --timeout 10m
 ```
 
 | Class | Kind | Creates on VAST |
@@ -872,16 +1105,24 @@ helm upgrade --install vastcosi vastcosi-2.7.4.tgz -n vast-cosi -f cosi-values.y
 
 **Deleting a volume claim or bucket claim deletes its data on VAST.**
 
-**With the VAST NFS client (8.5)**, give `vast-nfs` VAST's multipath mount options instead of
-`mountOptions: []`, with every VIP of the pool in `remoteports` (ranges `A-B`, joined with `~`):
+**With the VAST NFS client (8.5)**, `vast-nfs` needs VAST's multipath mount options instead of
+`mountOptions: []`, with every VIP of the pool in `remoteports` (ranges `A-B`, joined with `~`). Set
+`VIP_RANGES` in `my-site.env` and generate the files again (section 0); the line then reads:
 
 ```yaml
     mountOptions: ["nconnect=8", "noatime", "nodiratime", "rsize=1048576", "wsize=1048576", "tcp", "vers=3", "remoteports=172.16.0.10-172.16.0.13"]
 ```
 
-The in-tree NFS client refuses these options, so use them only when both workers run the VAST client.
-Mount options are the one setting of a class that can be changed: edit `csi-values.yaml` and run the
-`helm upgrade` for `vastcsi` again. Volumes keep the options they were created with.
+The in-tree NFS client refuses these options: they work only on nodes that run the VAST NFS client. Use them
+when both workers run it. If not every node runs it, give each pod that uses
+`vast-nfs` a nodeSelector on the label KMM sets when the client is loaded:
+
+```yaml
+      nodeSelector: {kmm.node.kubernetes.io/vast-kmm.vastnfs.ready: ""}
+```
+
+Mount options are the one setting of a class that can be changed: generate the files again, copy
+`csi/values.yaml` as above, and run the `helm upgrade` for `vastcsi` again. Volumes keep the options they were created with.
 
 ### 9.3 Check
 
@@ -891,6 +1132,9 @@ kubectl get bucketclass,bucketaccessclass
 kubectl get pods -n vast-csi
 kubectl get pods -n vast-cosi
 ```
+
+Good output: the classes `vast-nfs`, `vast-snapshot`, `vast-s3` and `vast-s3-key` are listed, and every pod
+is `Running` with all containers ready. `vast-snapshot` is missing if you removed `snapshotClasses:` in 9.2.
 
 To replace the token later: create the new token, replace both secrets
 (`kubectl -n vast-csi delete secret vast-mgmt`, then 9.1 again for that namespace), restart the controllers,
@@ -1024,6 +1268,9 @@ EOF
 kubectl apply -f vast-demo.yaml
 ```
 
+`--no-verify-ssl` in the S3 helper `s3.sh` is there because the S3 VIP's certificate is often not issued for
+the VIP address. Remove it if your S3 endpoint has a valid certificate.
+
 To measure the volume, run elbencho in the `bench` container. Write, then read with the same settings, then
 delete the files. 4 threads × 2 files × 64 MiB = 512 MiB, which fits the 1 GiB demo volume:
 
@@ -1034,9 +1281,6 @@ kubectl -n k8sm-demo exec $P -c bench -- elbencho -w -d -t 4 -n 1 -N 2 -s 64M -b
 kubectl -n k8sm-demo exec $P -c bench -- elbencho -r -t 4 -n 1 -N 2 -s 64M -b 1M --direct --nolive /data/elbencho
 kubectl -n k8sm-demo exec $P -c shell -- rm -rf /data/elbencho
 ```
-
-`--no-verify-ssl` is there because the S3 VIP's certificate is often not issued for the VIP address. Remove
-it if your S3 endpoint has a valid certificate.
 
 Wait for each part. Each takes seconds, except the first image pull, which can take minutes:
 
@@ -1154,7 +1398,8 @@ The file and the object are still there. Deleting or restarting a pod never dele
 
 ### 12.4 Shared access (optional)
 
-The volume is ReadWriteMany: pods on different nodes can use it at the same time.
+The volume is ReadWriteMany: pods on different nodes can use it at the same time. The node names below are
+the examples: use your node names (`kubectl get nodes`).
 
 ```bash
 kubectl -n $NS scale deploy/vast-demo --replicas=2
@@ -1232,13 +1477,17 @@ or `vms views` from 4.5).
 helm uninstall vastcosi -n vast-cosi --wait
 helm uninstall vastcsi -n vast-csi --wait
 kubectl delete namespace vast-cosi vast-csi
-rm -f /usr/local/bin/helm; rm -rf /root/vast
+rm -rf /root/vast
+rm -f /usr/local/bin/helm      # only if section 6 installed Helm for this guide
 ```
+
+Remove `/usr/local/bin/helm` only if you installed it in section 6 for this guide. If Helm was there before,
+keep it.
 
 **[computer]** From the project folder, remove the COSI controller and CRDs:
 
 ```bash
-kubectl delete -f vast/cosi-v0.2.2.yaml --ignore-not-found
+kubectl delete -f my-yaml/cosi-v0.2.2.yaml --ignore-not-found
 ```
 
 On each worker the driver can leave an empty folder:
@@ -1272,6 +1521,10 @@ cat /sys/module/sunrpc/parameters/nfs_bundle_version 2>/dev/null || echo "VAST N
 **[computer]** Delete the Module. When `spec` of each node's NodeModulesConfig no longer lists vastnfs, remove
 the vastnfs entry from its `status`. Use the entry's index: 0 when it is the only module.
 
+Use your node names (`kubectl get nodes`) in place of `worker-1` and `worker-2`. The last two lines delete
+KMM and cert-manager: run each **only if section 8.5 installed it**. If either was there before (8.5.2, 8.5.3),
+leave it, because other things on the cluster may use it.
+
 ```bash
 kubectl -n vast-kmm delete module vastnfs --wait=false
 kubectl get nmc worker-1 -o jsonpath='{.spec.modules[*].name} | {.status.modules[*].name}{"\n"}'   # " | vastnfs"
@@ -1284,8 +1537,8 @@ kubectl -n vast-kmm wait --for=delete module/vastnfs --timeout=180s
 kubectl get nodes -L kmm.node.kubernetes.io/vast-kmm.vastnfs.ready       # the label is gone
 kubectl label node worker-1 worker-2 vast-demo/vastnfs-
 kubectl delete namespace vast-kmm
-cd k8s-manager/scripts/kmm && kubectl delete -f kmm-v2.7.0.yaml
-kubectl delete -f cert-manager.yaml
+kubectl delete -f my-yaml/kmm/kmm-v2.7.0.yaml        # only if 8.5.3 installed KMM
+kubectl delete -f my-yaml/kmm/cert-manager.yaml      # only if 8.5.2 installed cert-manager
 ```
 
 **[workers]**, one at a time; then **[control plane]** the registry's folder:
@@ -1387,7 +1640,7 @@ Network and module differences are in memory and clear on reboot.
 | Where | What |
 |---|---|
 | VMS UI > User Management > Local Users | Delete leftover `bucket-...` users of buckets that failed. Successful buckets remove theirs |
-| VMS UI > Administrators > API Tokens | Revoke the token if it was ever shown or copied anywhere. Keep it otherwise, for a replay |
+| VMS UI > Administrators > API Tokens | Revoke the token when you are done. For a replay, create a new one (4.4) |
 | VMS UI | Keep the Tenant Admin, role, VIP pool and policies for a replay, or delete them |
 | [computer] | `rm -rf ~/k8s-demo` (kubeconfig) and `rm -f vast-demo.yaml hello-vast.txt` |
 
@@ -1502,7 +1755,7 @@ cause, and apply `vast-demo.yaml` again.
 
 | Document | For |
 |---|---|
-| [README.md](README.md) | The scripts that automate sections 1 to 9 and their revert |
+| [LAB-GUIDE.md](LAB-GUIDE.md) | The scripts that automate sections 1 to 9 and their revert |
 | [rke2/MANUAL.md](rke2/MANUAL.md) | RKE2 setup and revert by hand, in more detail |
 | [k8s-and-vast-demo-app-readme.md](k8s-and-vast-demo-app-readme.md) | The k8s-manager app, which runs all of this from a web page |
 | [VAST CSI Driver documentation](https://docs.vastdata.com/develop/docs/csi-driver) | The drivers' full reference |

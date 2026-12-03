@@ -1,0 +1,5 @@
+#!/bin/sh
+# kustomize for VAST's Makefile, served by kubectl's built-in kustomize: "kustomize build DIR" = "kubectl kustomize DIR".
+# Saves VAST's Makefile from downloading a kustomize binary.
+[ "$1" = build ] && shift
+exec kubectl kustomize "$@"

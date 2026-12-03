@@ -1,0 +1,9 @@
+             (K=${KERNEL_FULL_VERSION}; A=${K##*.}; R=$(echo "$K" | sed -n 's/.*\.el\([0-9]*\)_\([0-9]*\)\..*/\1.\2/p'); B=; \
+              echo "vast-k8s-kit: kernel-devel-$K is not in the build image's repositories; trying the Rocky Linux $R archive"; \
+              [ -n "$R" ] && for b in https://dl.rockylinux.org/vault/rocky/$R https://dl.rockylinux.org/pub/rocky/$R; do \
+                if curl -fsI "$b/AppStream/$A/os/Packages/k/kernel-devel-$K.rpm" >/dev/null; then B=$b; break; fi; done; \
+              [ -n "$B" ] && echo "vast-k8s-kit: kernel-devel-$K from $B" && \
+              curl -fsSL -o "/tmp/kernel-devel-$K.rpm" "$B/AppStream/$A/os/Packages/k/kernel-devel-$K.rpm" && \
+              (rpm --import "/etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-${R%%.*}" 2>/dev/null || rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-rockyofficial) && \
+              rpm -K "/tmp/kernel-devel-$K.rpm" && \
+              dnf install -y "/tmp/kernel-devel-$K.rpm" && rm -f "/tmp/kernel-devel-$K.rpm") || \

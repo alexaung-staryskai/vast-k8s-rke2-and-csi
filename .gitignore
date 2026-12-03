@@ -5,3 +5,6 @@ kubeconfig
 rke2/state/
 rke2/config.local.env
 my-notes.md
+# your site values and the YAML made from them (all-manual-guide.md, section 0)
+my-site.env
+my-yaml/
