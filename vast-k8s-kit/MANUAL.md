@@ -145,6 +145,7 @@ do, and you type the word shown to go on. Anything else cancels, and nothing mor
 | `uninstall kmm` | It unloads the VAST NFS client from every node | `remove` |
 | `uninstall csi`, `cosi` or `cosi-controller` | It removes that part | `remove` |
 | `uninstall` (all) | It removes the VAST NFS client, both drivers and the COSI controller that the kit installed | `remove` |
+| `cleanall` | It removes the test registry and the nodes' plain-HTTP `registries.yaml` of 6.4 | `clean` |
 
 `--yes` answers every confirmation for you, for automation. The token is still asked for, unless `VMS_TOKEN`
 is set. `install` of the COSI controller, CSI and COSI asks no confirmation: it only adds to the cluster, and run
@@ -540,6 +541,23 @@ this order: the VAST NFS client (VAST's graceful unload; nodes with NFS mounts i
 driver, the CSI driver, the COSI controller. It removes only what it installed: your own
 cert-manager, KMM or COSI controller stay. On OpenShift, Red Hat's KMM operator stays; remove it in
 OperatorHub if nothing else uses it.
+
+**The test registry of 6.4** is not removed by `uninstall`, because you set it up yourself. Remove it, and the
+plain-HTTP `registries.yaml` on the nodes, with:
+
+```bash
+./vast-kit.sh cleanall
+```
+
+| It removes | Only if |
+|---|---|
+| Namespace `vast-registry` (frees node port 30500) | It holds the test registry: the `registry` image of `manifests/test-registry.yaml` |
+| `/etc/rancher/rke2/registries.yaml` (or k3s) on each node, then restarts `rke2`/`k3s` on that node | The file holds nothing but the entry for `KMM_IMG_REPO`'s host. A file with other entries, or one written by the lab web app's `kmm.sh`, is kept and reported |
+
+**How `cleanall` changes the nodes.** It works through one short-lived privileged pod per node, the only kit
+command that changes the nodes. It goes one node at a time, workers first, and waits for each node to be `Ready`
+before the next. Running pods keep running during the restart. On a server node the API server restarts too, for
+a minute or so. Run it when other tools refuse port 30500 or a `registries.yaml` they did not write.
 
 Then, on VAST: revoke the API token (VMS UI > API Tokens) when you no longer need it.
 

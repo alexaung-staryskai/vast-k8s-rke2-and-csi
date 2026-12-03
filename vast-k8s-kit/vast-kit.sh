@@ -6,7 +6,8 @@
 #   - optionally, the VAST NFS multipath client, loaded on the nodes by Kernel Module Management (KMM)
 #
 # It works from the YAML files that ./generate-yaml.sh wrote into out/, so you can review everything before it is applied.
-# It runs on your computer with kubectl (or oc) and helm, and never logs in to the nodes.
+# It runs on your computer with kubectl (or oc) and helm, and never logs in to the nodes. Only 'cleanall' changes a
+# file on the nodes, through a short-lived privileged pod per node.
 #
 # How this file is laid out:
 #   1. Command line              what was asked for (COMMAND, PART, options)
@@ -42,6 +43,9 @@ usage: ./vast-kit.sh COMMAND [PART] [--site FILE] [--out DIR] [--yes]
   test                       create a test volume, bucket and pod, then prove they work (and multipath)
   test-clean                 delete the test namespace, its volume and bucket (their data on VAST too)
   uninstall [PART]           remove PART, or all of them in reverse order. Refuses while claims still exist
+  cleanall                   remove what the test setup of MANUAL.md 6.4 left: the test registry (vast-registry)
+                             and each node's registries.yaml if it holds only that registry's entry (rke2/k3s
+                             restart, one node at a time)
 
 PART: cosi-controller | csi | cosi | kmm        (kmm only with KMM=yes in site.env)
 Files come from out/ (./generate-yaml.sh). The VMS API token is asked for at a hidden prompt, or read from
@@ -62,7 +66,7 @@ while [ $# -gt 0 ]; do case "$1" in
   *) echo "unknown argument: $1" >&2; usage;;
 esac; done
 case $CMD in
-  check|check-vast|install|kmm-prepare|verify|test|test-clean|uninstall) ;;
+  check|check-vast|install|kmm-prepare|verify|test|test-clean|uninstall|cleanall) ;;
   -h|--help|help) usage 0;;
   *) usage;;
 esac
@@ -103,7 +107,7 @@ label_ours(){ k label ns "$1" "$MARK=true" --overwrite >/dev/null; }
 
 # Every command except the two checks works from out/: the files must exist, be newer than site.env (otherwise
 # what you reviewed is not what would be applied), and say which platform they were generated for.
-if [ "$CMD" != check ] && [ "$CMD" != check-vast ]; then
+if [ "$CMD" != check ] && [ "$CMD" != check-vast ] && [ "$CMD" != cleanall ]; then
   [ -r "$OUT/site.env.used" ] || die "no generated files in $OUT: run ./generate-yaml.sh first"
   [ "$OUT/site.env.used" -nt "$SITE" ] || die "$SITE changed after the files were generated: run ./generate-yaml.sh again"
   # shellcheck disable=SC1091
@@ -609,6 +613,88 @@ u_cosi_controller(){ say "remove the COSI controller"
   k delete -f "$OUT/01-cosi-controller.yaml" --ignore-not-found >/dev/null; ok "COSI controller and CRDs removed"; }
 
 # =====================================================================================================================
+# 5g. cleanall: removes what the test setup of MANUAL.md 6.4 put on the cluster by hand, outside the kit:
+#   - the test registry (namespace vast-registry, from manifests/test-registry.yaml)
+#   - registries.yaml on the nodes, if it holds only the plain-HTTP entry for that registry (KMM_IMG_REPO)
+# Run it after 'uninstall', for example before installing the VAST NFS client another way. Other tools refuse to
+# reuse node port 30500 or to overwrite a registries.yaml they did not write.
+# This is the one command that changes the nodes: one privileged pod per node (hostPID, nsenter into the host)
+# removes the file and restarts rke2/k3s ten seconds later, so the change takes effect. One node at a time; the next
+# node waits until the cluster answers and this node is Ready again. Running pods are not stopped by the restart.
+# Never removed: a registries.yaml written by the web app (marker line), or one with any other entry.
+# =====================================================================================================================
+# The host-side script, run in the node's namespaces. H is the registry's HOST:PORT.
+CLEANSH='for F in /etc/rancher/rke2/registries.yaml /etc/rancher/k3s/registries.yaml; do
+  [ -e "$F" ] || continue
+  if grep -qx "# vast-kmm: written by kmm.sh" "$F"; then echo "KEEP $F: written by the web app (kmm.sh)"; continue; fi
+  if [ "$(grep -v "^[[:space:]]*#" "$F" | tr -d " \t\r\n\"'"'"'")" != "mirrors:$H:endpoint:-http://$H" ]; then
+    echo "KEEP $F: it has entries other than http://$H, edit it by hand"; continue; fi
+  rm -f "$F" || { echo "FAIL cannot remove $F"; exit 1; }
+  echo "REMOVED $F"
+  S=; for s in rke2-server rke2-agent k3s k3s-agent; do systemctl is-active -q $s && { S=$s; break; }; done
+  if [ -n "$S" ]; then systemd-run --quiet --on-active=10 systemctl restart "$S" && echo "RESTART $S"; fi
+done; echo DONE; exit 0'
+do_cleanall(){ local host=${KMM_IMG_REPO%%/*} ns=$TEST_NAMESPACE made_ns=0 n log img i nodes
+  [ -n "${KMM_IMG_REPO:-}" ] || die "KMM_IMG_REPO is empty in $SITE: cleanall needs it to recognise the test registry's entry in registries.yaml"
+  say "what cleanall would remove"
+  if exists ns vast-registry; then img=$(k -n vast-registry get deploy registry -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
+    echo "  - namespace vast-registry: the test registry (${img:-no registry deployment})"; fi
+  echo "  - on every node: /etc/rancher/rke2/registries.yaml (or k3s), only if it holds nothing but the entry for http://$host,"
+  echo "    then a restart of rke2/k3s on that node, one node at a time"
+  confirm "This removes the items above. Running pods keep running; each node's rke2/k3s restarts after its file is removed." clean
+
+  # --- the test registry: only if it is the plain registry image of manifests/test-registry.yaml
+  say "test registry"
+  if ! exists ns vast-registry; then ok "no namespace vast-registry"
+  else case ${img:-} in docker.io/library/registry:*|registry:*)
+      k delete ns vast-registry --timeout=300s >/dev/null; ok "namespace vast-registry removed (node port ${host##*:} is free)";;
+    *) wa "namespace vast-registry does not hold the kit's test registry (image '${img:-none}'): kept";; esac; fi
+
+  # --- registries.yaml on each node: workers first, control plane last (its restart briefly stops the API server)
+  say "registries.yaml on the nodes"
+  exists ns "$ns" || { k create ns "$ns" >/dev/null; made_ns=1; }
+  nodes="$(k get nodes -l '!node-role.kubernetes.io/control-plane' -o jsonpath='{.items[*].metadata.name}') $(k get nodes -l node-role.kubernetes.io/control-plane -o jsonpath='{.items[*].metadata.name}')"
+  for n in $nodes; do
+    k -n "$ns" delete pod "vast-kit-clean-$n" --ignore-not-found >/dev/null 2>&1 || true
+    cat <<EOF | k apply -f - >/dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: vast-kit-clean-$n, namespace: $ns, labels: {app: vast-kit-clean}}
+spec:
+  nodeName: $n
+  hostPID: true
+  restartPolicy: Never
+  tolerations: [{operator: Exists}]
+  containers:
+    - name: clean
+      image: busybox:1.36@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+      securityContext: {privileged: true}
+      env: [{name: H, value: "$host"}]
+      command: ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "--", "sh", "-c"]
+      args:
+        - |
+$(printf '%s\n' "$CLEANSH" | sed 's/^/          /')
+EOF
+    k -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded pod/"vast-kit-clean-$n" --timeout=120s >/dev/null 2>&1 || true
+    log=$(k -n "$ns" logs "vast-kit-clean-$n" 2>/dev/null || true)
+    k -n "$ns" delete pod "vast-kit-clean-$n" --wait=false >/dev/null 2>&1 || true
+    echo "  $n:"
+    # The script ends with DONE; without it the pod did not run on the host (image, nsenter or scheduling problem).
+    grep -qx DONE <<< "$log" || { no "the cleanup did not run on $n: ${log:-no output}"; continue; }
+    grep -qE '^(REMOVED|KEEP|FAIL)' <<< "$log" || ok "no registries.yaml"
+    while read -r w rest; do case $w in
+      REMOVED) ok "removed $rest";; KEEP) wa "kept $rest";; FAIL) no "$rest";; RESTART) ok "restarting $rest in 10 s";;
+      DONE) ;; *) echo "        $w $rest";; esac; done <<< "$log"
+    # After a restart: wait for the API server (it restarts too on a server node), then for the node to be Ready.
+    if grep -q '^RESTART' <<< "$log"; then sleep 30
+      for i in $(seq 1 60); do k get --raw /readyz >/dev/null 2>&1 && break; sleep 5; done
+      k wait --for=condition=Ready node/"$n" --timeout=300s >/dev/null && ok "$n is Ready again" || no "$n did not become Ready: kubectl describe node $n"
+    fi
+  done
+  [ $made_ns = 0 ] || k delete ns "$ns" --wait=false >/dev/null
+  echo; [ $BAD = 0 ] && echo "Clean." || { echo "Some steps failed: see the FAIL lines above."; exit 1; }; }
+
+# =====================================================================================================================
 # 6. Dispatch: run the command given on the command line
 # =====================================================================================================================
 case $CMD in
@@ -617,6 +703,7 @@ case $CMD in
   verify) do_verify;;
   test) do_test;;
   test-clean) do_test_clean;;
+  cleanall) do_cleanall;;
   kmm-prepare) [ "$PLATFORM" = kubernetes ] || die "kmm-prepare is for Kubernetes; on OpenShift, 'install kmm' does all"
     confirm "This drains each node in turn and unloads the in-tree NFS client (pods move to other nodes)." prepare; make_vast prepare-workers;;
   install) case $PART in

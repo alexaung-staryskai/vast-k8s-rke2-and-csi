@@ -29,6 +29,7 @@ cp site.env.example site.env       # your VAST and cluster values; no secrets
 ./vast-kit.sh verify               # is everything running
 ./vast-kit.sh test                 # a test volume, bucket and pod; test-clean removes them
 ./vast-kit.sh uninstall            # removes what it installed; refuses while claims exist
+./vast-kit.sh cleanall             # removes registry and registry related yaml files in all k8s nodes (not for production)
 ```
 
 | File | What it is |
